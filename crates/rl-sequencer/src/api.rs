@@ -1,0 +1,275 @@
+//! Issuer API (authenticated) and public dynamic API (technical documentation §17).
+
+use crate::sequencer::{Error, Published, Sequencer, Submitted};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use rl_merkle::{Hash, leaf_hash};
+use rl_storage::Storage;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct ApiConfig {
+    /// SHA-256 hashes of accepted bearer tokens.
+    pub token_hashes: HashSet<[u8; 32]>,
+    /// Also serve the log's static files (for development; production uses a CDN).
+    pub serve_static: bool,
+    /// How long `wait=true` submissions wait for a checkpoint.
+    pub wait_timeout: Duration,
+}
+
+struct AppState<S> {
+    seq: Sequencer<S>,
+    cfg: ApiConfig,
+}
+
+pub fn router<S: Storage>(seq: Sequencer<S>, cfg: ApiConfig) -> Router {
+    let serve_static = cfg.serve_static;
+    let state = Arc::new(AppState { seq, cfg });
+    let mut r = Router::new()
+        .route("/v1/add-entry", post(add_entry::<S>))
+        .route("/v1/lookup", get(lookup::<S>))
+        .route("/v1/proof", get(proof::<S>))
+        .route("/v1/consistency", get(consistency::<S>))
+        .route("/healthz", get(|| async { "ok" }));
+    if serve_static {
+        r = r
+            .route("/checkpoint", get(static_checkpoint::<S>))
+            .route("/tile/{*rest}", get(static_tile::<S>));
+    }
+    r.with_state(state)
+}
+
+/// SHA-256 of a bearer token, as stored in configuration.
+pub fn hash_token(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<Error> for ApiError {
+    fn from(e: Error) -> Self {
+        let code = match &e {
+            Error::Rejected(_) => StatusCode::BAD_REQUEST,
+            Error::Proof(_) => StatusCode::BAD_REQUEST,
+            Error::Shutdown => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        if code == StatusCode::INTERNAL_SERVER_ERROR {
+            tracing::error!(error = %e, "request failed");
+            return ApiError(code, "internal error".into());
+        }
+        ApiError(code, e.to_string())
+    }
+}
+
+fn authorize<S>(st: &AppState<S>, headers: &HeaderMap) -> Result<(), ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing bearer token".into()))?;
+    if st.cfg.token_hashes.contains(&hash_token(token)) {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::UNAUTHORIZED, "unknown token".into()))
+    }
+}
+
+fn b64_hashes(hs: &[Hash]) -> Vec<String> {
+    hs.iter().map(|h| B64.encode(h)).collect()
+}
+
+#[derive(Deserialize)]
+struct AddParams {
+    #[serde(default = "yes")]
+    wait: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+pub struct AddResponse {
+    pub index: u64,
+    pub leaf_hash: String,
+    pub tree_size: u64,
+    pub inclusion_proof: Vec<String>,
+    pub checkpoint: String,
+}
+
+async fn add_entry<S: Storage>(
+    State(st): State<Arc<AppState<S>>>,
+    headers: HeaderMap,
+    Query(p): Query<AddParams>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    authorize(&st, &headers)?;
+    let (outcome, lh) = st.seq.submit(&body)?;
+    if !p.wait && outcome == Submitted::Pending {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "leaf_hash": hex::encode(lh) })),
+        )
+            .into_response());
+    }
+    let (index, published) = tokio::time::timeout(st.cfg.wait_timeout, st.seq.wait_published(&lh))
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::ACCEPTED,
+                format!("still pending; look up leaf_hash {}", hex::encode(lh)),
+            )
+        })??;
+    Ok(Json(proof_bundle(&st.seq, index, &lh, published).await?).into_response())
+}
+
+async fn proof_bundle<S: Storage>(
+    seq: &Sequencer<S>,
+    index: u64,
+    lh: &Hash,
+    p: Published,
+) -> Result<AddResponse, ApiError> {
+    let proof = seq.inclusion_proof(index, p.size).await?;
+    // Never hand out a proof we have not checked.
+    rl_merkle::verify_inclusion(lh, index, p.size, &proof, &p.root).map_err(|e| {
+        ApiError::from(Error::Fatal(format!(
+            "self-check of inclusion proof failed: {e}"
+        )))
+    })?;
+    Ok(AddResponse {
+        index,
+        leaf_hash: hex::encode(lh),
+        tree_size: p.size,
+        inclusion_proof: b64_hashes(&proof),
+        checkpoint: p.checkpoint,
+    })
+}
+
+#[derive(Deserialize)]
+struct LookupParams {
+    leaf_hash: String,
+}
+
+async fn lookup<S: Storage>(
+    State(st): State<Arc<AppState<S>>>,
+    headers: HeaderMap,
+    Query(q): Query<LookupParams>,
+) -> Result<Response, ApiError> {
+    authorize(&st, &headers)?;
+    let lh: Hash = hex::decode(&q.leaf_hash)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "leaf_hash must be 64 hex digits".into(),
+            )
+        })?;
+    let p = st.seq.latest();
+    match st.seq.lookup(&lh)? {
+        Some(i) if i < p.size => Ok(Json(proof_bundle(&st.seq, i, &lh, p).await?).into_response()),
+        Some(_) => Err(ApiError(
+            StatusCode::ACCEPTED,
+            "integrated; checkpoint not yet published".into(),
+        )),
+        None => Err(ApiError(StatusCode::NOT_FOUND, "not in the log".into())),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProofParams {
+    index: u64,
+    size: u64,
+}
+
+async fn proof<S: Storage>(
+    State(st): State<Arc<AppState<S>>>,
+    Query(q): Query<ProofParams>,
+) -> Result<Response, ApiError> {
+    let proof = st.seq.inclusion_proof(q.index, q.size).await?;
+    Ok(Json(serde_json::json!({ "index": q.index, "tree_size": q.size, "inclusion_proof": b64_hashes(&proof) }))
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct ConsistencyParams {
+    from: u64,
+    to: u64,
+}
+
+async fn consistency<S: Storage>(
+    State(st): State<Arc<AppState<S>>>,
+    Query(q): Query<ConsistencyParams>,
+) -> Result<Response, ApiError> {
+    let proof = st.seq.consistency_proof(q.from, q.to).await?;
+    Ok(Json(
+        serde_json::json!({ "from": q.from, "to": q.to, "consistency_proof": b64_hashes(&proof) }),
+    )
+    .into_response())
+}
+
+async fn serve_file<S: Storage>(st: &AppState<S>, path: &str) -> Result<Response, ApiError> {
+    let data = st
+        .seq
+        .storage()
+        .get(path)
+        .await
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "not found".into()))?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not found".into()))?;
+    let full = rl_tiles::Tile::parse_path(path).is_ok_and(|(t, _)| t.is_full());
+    let cache = if full {
+        rl_storage::CachePolicy::Immutable
+    } else {
+        rl_storage::CachePolicy::Short
+    };
+    let ctype = if path == "checkpoint" {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    Ok((
+        [
+            (header::CACHE_CONTROL, cache.header()),
+            (header::CONTENT_TYPE, ctype),
+        ],
+        data,
+    )
+        .into_response())
+}
+
+async fn static_checkpoint<S: Storage>(
+    State(st): State<Arc<AppState<S>>>,
+) -> Result<Response, ApiError> {
+    serve_file(&st, "checkpoint").await
+}
+
+async fn static_tile<S: Storage>(
+    State(st): State<Arc<AppState<S>>>,
+    Path(rest): Path<String>,
+) -> Result<Response, ApiError> {
+    let path = format!("tile/{rest}");
+    rl_tiles::Tile::parse_path(&path)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "not found".into()))?;
+    serve_file(&st, &path).await
+}
+
+/// Leaf hash of an entry, hex-encoded (for clients and logs).
+pub fn leaf_hash_hex(entry: &[u8]) -> String {
+    hex::encode(leaf_hash(entry))
+}

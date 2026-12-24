@@ -1,0 +1,497 @@
+//! The sequencer: the log's single writer.
+//!
+//! Per batch, in this order (technical documentation §9.3):
+//! 1. take pending entries in arrival order and append them to a copy of the edge;
+//! 2. write the new tiles and entry bundles to storage;
+//! 3. in one SQLite transaction, remove them from the pending pool, record their indices and
+//!    the new `(size, root)` (refusing if another root was ever recorded for that size);
+//! 4. sign and publish the checkpoint.
+//!
+//! A crash before step 3 leaves the entries pending; the next batch rewrites the same tiles
+//! with the same contents. A crash after step 3 is repaired by republishing the checkpoint.
+
+use crate::db::{CommitError, Db, State};
+use crate::edge::Edge;
+use crate::proofs::with_tiles;
+use futures::StreamExt;
+use rl_merkle::{EMPTY_ROOT, Hash, leaf_hash, tree_hash};
+use rl_note::{Checkpoint, Note, Signer, Verifier};
+use rl_storage::{CachePolicy, Storage};
+use rl_tiles::new_tiles;
+use std::collections::HashSet;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, watch};
+
+/// Checks an entry before it is accepted into the pending pool.
+pub trait EntryValidator: Send + Sync + 'static {
+    fn validate(&self, entry: &[u8]) -> Result<(), String>;
+}
+
+/// Accepts any entry within the size limit. Used until the issuer registry (M2) is in place.
+pub struct AcceptAll;
+
+impl EntryValidator for AcceptAll {
+    fn validate(&self, _entry: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SequencerConfig {
+    pub origin: String,
+    pub batch_interval: Duration,
+    pub batch_max: usize,
+    pub max_entry_size: usize,
+}
+
+impl SequencerConfig {
+    pub fn new(origin: &str) -> Self {
+        Self {
+            origin: origin.into(),
+            batch_interval: Duration::from_secs(1),
+            batch_max: 4096,
+            max_entry_size: 1024,
+        }
+    }
+}
+
+/// The latest published checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub size: u64,
+    pub root: Hash,
+    pub checkpoint: String,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// The entry was rejected.
+    Rejected(String),
+    Db(rusqlite::Error),
+    Storage(std::io::Error),
+    Proof(String),
+    /// Local and published state disagree, or a second root would be signed for a size.
+    /// The sequencer must stop and a human must investigate.
+    Fatal(String),
+    Shutdown,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Rejected(m) => write!(f, "entry rejected: {m}"),
+            Error::Db(e) => write!(f, "database: {e}"),
+            Error::Storage(e) => write!(f, "storage: {e}"),
+            Error::Proof(e) => write!(f, "proof: {e}"),
+            Error::Fatal(m) => write!(f, "FATAL: {m}"),
+            Error::Shutdown => f.write_str("sequencer shut down"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Db(e)
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Storage(e)
+    }
+}
+
+/// Outcome of a submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submitted {
+    /// Already in the log at this index.
+    Integrated(u64),
+    /// In the pending pool (or already was).
+    Pending,
+}
+
+struct Inner<S> {
+    cfg: SequencerConfig,
+    storage: S,
+    signer: Signer,
+    verifier: Verifier,
+    validator: Box<dyn EntryValidator>,
+    db: Mutex<Db>,
+    edge: tokio::sync::Mutex<Edge>,
+    published: watch::Sender<Published>,
+    wake: Notify,
+}
+
+/// A handle to the sequencer. Cheap to clone.
+pub struct Sequencer<S> {
+    inner: Arc<Inner<S>>,
+}
+
+impl<S> Clone for Sequencer<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl<S: Storage> Sequencer<S> {
+    /// Opens the sequencer, checking local state against storage and repairing an
+    /// unpublished checkpoint. Refuses to start if they disagree.
+    pub async fn open(
+        cfg: SequencerConfig,
+        db: Db,
+        storage: S,
+        signer: Signer,
+        validator: Box<dyn EntryValidator>,
+    ) -> Result<Self, Error> {
+        if signer.name() != cfg.origin {
+            return Err(Error::Fatal(format!(
+                "signing key is for {:?}, log origin is {:?}",
+                signer.name(),
+                cfg.origin
+            )));
+        }
+        db.init_state(&EMPTY_ROOT)?;
+        let state = db.state()?.expect("state row exists");
+        let edge = Edge::load(&storage, state.size).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                Error::Fatal(format!("tiles in storage are inconsistent: {e}"))
+            } else {
+                Error::Storage(e)
+            }
+        })?;
+        let root = tree_hash(&edge, state.size).map_err(|e| Error::Fatal(e.to_string()))?;
+        if root != state.root {
+            return Err(Error::Fatal(format!(
+                "tiles in storage give a different root at size {} than the database",
+                state.size
+            )));
+        }
+        let verifier = signer.verifier();
+        let remote = match storage.get("checkpoint").await? {
+            Some(b) => Some(read_own_checkpoint(&b, &verifier, &cfg.origin)?),
+            None => None,
+        };
+        match &remote {
+            Some(c) if c.size > state.size => {
+                return Err(Error::Fatal(format!(
+                    "published checkpoint (size {}) is ahead of the database (size {}); wrong database?",
+                    c.size, state.size
+                )));
+            }
+            Some(c) if c.size == state.size && c.root != state.root => {
+                return Err(Error::Fatal(format!(
+                    "published root at size {} differs from database",
+                    c.size
+                )));
+            }
+            Some(c) if c.size < state.size => {
+                // Crash after commit, before publish. The published tree must be a prefix.
+                let r = with_tiles(&storage, c.size, |rd| tree_hash(rd, c.size))
+                    .await
+                    .map_err(Error::Proof)?;
+                if r != c.root {
+                    return Err(Error::Fatal(format!(
+                        "published checkpoint at size {} is not a prefix of the log",
+                        c.size
+                    )));
+                }
+                if db.signed_root(c.size)?.is_some_and(|r| r != c.root) {
+                    return Err(Error::Fatal(format!(
+                        "published root at size {} was never recorded",
+                        c.size
+                    )));
+                }
+            }
+            _ => {}
+        }
+        let initial = Published {
+            size: remote.as_ref().map_or(0, |c| c.size),
+            root: remote.as_ref().map_or(EMPTY_ROOT, |c| c.root),
+            checkpoint: String::new(),
+        };
+        let (published, _) = watch::channel(initial);
+        let seq = Self {
+            inner: Arc::new(Inner {
+                cfg,
+                storage,
+                signer,
+                verifier,
+                validator,
+                db: Mutex::new(db),
+                edge: tokio::sync::Mutex::new(edge),
+                published,
+                wake: Notify::new(),
+            }),
+        };
+        // Publish (or republish) the checkpoint for the current state.
+        seq.publish(&state).await?;
+        Ok(seq)
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.inner.cfg.origin
+    }
+
+    pub fn verifier(&self) -> &Verifier {
+        &self.inner.verifier
+    }
+
+    pub fn storage(&self) -> &S {
+        &self.inner.storage
+    }
+
+    pub fn config(&self) -> &SequencerConfig {
+        &self.inner.cfg
+    }
+
+    /// The latest published checkpoint.
+    pub fn latest(&self) -> Published {
+        self.inner.published.borrow().clone()
+    }
+
+    /// Validates an entry and adds it to the pending pool.
+    pub fn submit(&self, entry: &[u8]) -> Result<(Submitted, Hash), Error> {
+        let cfg = &self.inner.cfg;
+        if entry.is_empty() || entry.len() > cfg.max_entry_size {
+            return Err(Error::Rejected(format!(
+                "entry size must be 1..={} bytes",
+                cfg.max_entry_size
+            )));
+        }
+        self.inner
+            .validator
+            .validate(entry)
+            .map_err(Error::Rejected)?;
+        let lh = leaf_hash(entry);
+        let db = self.inner.db.lock().unwrap();
+        if let Some(i) = db.integrated_index(&lh)? {
+            return Ok((Submitted::Integrated(i), lh));
+        }
+        db.add_pending(&lh, entry, now())?;
+        if db.pending_count()? >= cfg.batch_max as u64 {
+            self.inner.wake.notify_one();
+        }
+        Ok((Submitted::Pending, lh))
+    }
+
+    /// Index of an integrated entry, by leaf hash.
+    pub fn lookup(&self, leaf_hash: &Hash) -> Result<Option<u64>, Error> {
+        Ok(self.inner.db.lock().unwrap().integrated_index(leaf_hash)?)
+    }
+
+    /// Waits until the entry with `leaf_hash` is in a published checkpoint.
+    pub async fn wait_published(&self, leaf_hash: &Hash) -> Result<(u64, Published), Error> {
+        let mut rx = self.inner.published.subscribe();
+        loop {
+            let p = rx.borrow_and_update().clone();
+            if let Some(i) = self.lookup(leaf_hash)?
+                && i < p.size
+            {
+                return Ok((i, p));
+            }
+            rx.changed().await.map_err(|_| Error::Shutdown)?;
+        }
+    }
+
+    /// Integrates one batch. Returns the number of new entries.
+    pub async fn integrate_once(&self) -> Result<usize, Error> {
+        let inner = &*self.inner;
+        let mut edge = inner.edge.lock().await;
+
+        // Repair a checkpoint that was committed but not published.
+        if self.latest().size < edge.size() {
+            let state = inner.db.lock().unwrap().state()?.expect("state");
+            self.publish(&state).await?;
+        }
+
+        let batch = inner.db.lock().unwrap().pending(inner.cfg.batch_max)?;
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let old = edge.size();
+        let mut next = edge.clone();
+        let mut done = Vec::with_capacity(batch.len());
+        let mut integrated = Vec::with_capacity(batch.len());
+        let mut seen = HashSet::new();
+        {
+            let db = inner.db.lock().unwrap();
+            for row in batch {
+                done.push(row.id);
+                if !seen.insert(row.leaf_hash) || db.integrated_index(&row.leaf_hash)?.is_some() {
+                    continue; // duplicate of an entry already in the log
+                }
+                let i = next.push(row.entry);
+                integrated.push((row.leaf_hash, i));
+            }
+        }
+        let new = next.size();
+        if new == old {
+            inner.db.lock().unwrap().drop_pending(&done)?;
+            return Ok(0);
+        }
+
+        // Write tiles and bundles.
+        let mut writes = Vec::new();
+        for t in new_tiles(old, new) {
+            let policy = if t.is_full() {
+                CachePolicy::Immutable
+            } else {
+                CachePolicy::Short
+            };
+            let data = next.tile_data(t).map_err(|e| Error::Fatal(e.0))?;
+            writes.push((t.path(), data, policy));
+            if t.level == 0 {
+                let data = next.bundle_data(t).map_err(|e| Error::Fatal(e.0))?;
+                writes.push((t.entries_path(), data, policy));
+            }
+        }
+        let storage = &inner.storage;
+        let mut results = futures::stream::iter(writes)
+            .map(|(p, d, c)| async move { storage.put(&p, d, c).await })
+            .buffer_unordered(16);
+        while let Some(r) = results.next().await {
+            r?;
+        }
+
+        let root = tree_hash(&next, new).map_err(|e| Error::Fatal(e.to_string()))?;
+        match inner
+            .db
+            .lock()
+            .unwrap()
+            .commit_batch(&done, &integrated, new, &root)
+        {
+            Ok(()) => {}
+            Err(CommitError::Db(e)) => return Err(e.into()),
+            Err(CommitError::RootConflict { size }) => {
+                return Err(Error::Fatal(format!(
+                    "refusing to record a second root for size {size}"
+                )));
+            }
+        }
+        next.trim();
+        *edge = next;
+        let state = State {
+            size: new,
+            root,
+            checkpoint: None,
+        };
+        self.publish(&state).await?;
+        tracing::info!(size = new, added = integrated.len(), "integrated batch");
+        Ok(integrated.len())
+    }
+
+    /// Signs and publishes the checkpoint for `state`.
+    async fn publish(&self, state: &State) -> Result<(), Error> {
+        let inner = &*self.inner;
+        // Belt and braces: never sign a root that was not recorded for this size.
+        let recorded = inner.db.lock().unwrap().signed_root(state.size)?;
+        if state.size > 0 && recorded != Some(state.root) {
+            return Err(Error::Fatal(format!(
+                "root for size {} not recorded before signing",
+                state.size
+            )));
+        }
+        let text = Checkpoint::new(&inner.cfg.origin, state.size, state.root).to_text();
+        // Ed25519 is deterministic: re-signing the same checkpoint gives the same note.
+        let note =
+            Note::sign(&text, &[&inner.signer], None).map_err(|e| Error::Fatal(e.to_string()))?;
+        // M3: collect witness cosignatures here before publishing.
+        let signed = note.to_string();
+        inner
+            .storage
+            .put(
+                "checkpoint",
+                signed.clone().into_bytes(),
+                CachePolicy::Short,
+            )
+            .await?;
+        inner
+            .db
+            .lock()
+            .unwrap()
+            .set_checkpoint(state.size, &signed)?;
+        inner.published.send_replace(Published {
+            size: state.size,
+            root: state.root,
+            checkpoint: signed,
+        });
+        Ok(())
+    }
+
+    /// Runs the batching loop until a fatal error.
+    pub async fn run(&self) -> Error {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(self.inner.cfg.batch_interval) => {}
+                _ = self.inner.wake.notified() => {}
+            }
+            match self.integrate_once().await {
+                Ok(_) => {}
+                Err(e @ Error::Fatal(_)) => {
+                    tracing::error!(error = %e, "sequencer stopping");
+                    return e;
+                }
+                Err(e) => tracing::warn!(error = %e, "batch failed; will retry"),
+            }
+        }
+    }
+
+    /// Inclusion proof for `index` in the published tree of `size`.
+    pub async fn inclusion_proof(&self, index: u64, size: u64) -> Result<Vec<Hash>, Error> {
+        if size > self.latest().size {
+            return Err(Error::Proof(format!(
+                "size {size} is beyond the published tree"
+            )));
+        }
+        with_tiles(&self.inner.storage, size, |r| {
+            rl_merkle::inclusion_proof(r, index, size)
+        })
+        .await
+        .map_err(Error::Proof)
+    }
+
+    /// Consistency proof between two published tree sizes.
+    pub async fn consistency_proof(&self, old: u64, new: u64) -> Result<Vec<Hash>, Error> {
+        if new > self.latest().size {
+            return Err(Error::Proof(format!(
+                "size {new} is beyond the published tree"
+            )));
+        }
+        with_tiles(&self.inner.storage, new, |r| {
+            rl_merkle::consistency_proof(r, old, new)
+        })
+        .await
+        .map_err(Error::Proof)
+    }
+}
+
+fn read_own_checkpoint(bytes: &[u8], v: &Verifier, origin: &str) -> Result<Checkpoint, Error> {
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| Error::Fatal("published checkpoint is not UTF-8".into()))?;
+    let opened = Note::parse(s)
+        .and_then(|n| n.open(std::slice::from_ref(v)))
+        .map_err(|e| {
+            Error::Fatal(format!(
+                "published checkpoint does not verify with our key: {e}"
+            ))
+        })?;
+    let c = Checkpoint::parse(&opened.text).map_err(|e| Error::Fatal(e.to_string()))?;
+    if c.origin != origin {
+        return Err(Error::Fatal(
+            "published checkpoint has another origin".into(),
+        ));
+    }
+    Ok(c)
+}

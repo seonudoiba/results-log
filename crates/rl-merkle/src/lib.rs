@@ -416,7 +416,7 @@ impl MemoryTree {
         self.levels[0].push(h);
         let index = self.levels[0].len() as u64 - 1;
         let mut l = 0;
-        while self.levels[l].len() % 2 == 0 {
+        while self.levels[l].len().is_multiple_of(2) {
             let n = self.levels[l].len();
             let parent = node_hash(&self.levels[l][n - 2], &self.levels[l][n - 1]);
             if self.levels.len() == l + 1 {

@@ -244,10 +244,7 @@ pub fn decode_hash_tile(tile: Tile, data: &[u8]) -> Result<Vec<Hash>, ReadError>
             tile.width as usize * 32
         )));
     }
-    Ok(data
-        .chunks_exact(32)
-        .map(|c| c.try_into().unwrap())
-        .collect())
+    Ok(data.as_chunks::<32>().0.to_vec())
 }
 
 /// Builds the data of `tile` from a reader that has every hash in it.
@@ -326,8 +323,10 @@ fn complete_hash(hashes: &[Hash]) -> Hash {
     let mut level: Vec<Hash> = hashes.to_vec();
     while level.len() > 1 {
         level = level
-            .chunks_exact(2)
-            .map(|p| node_hash(&p[0], &p[1]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[l, r]| node_hash(l, r))
             .collect();
     }
     level[0]

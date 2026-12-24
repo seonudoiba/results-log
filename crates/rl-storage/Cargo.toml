@@ -1,0 +1,19 @@
+[package]
+name = "rl-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+object_store = { version = "0.14.2", features = ["aws"], optional = true }
+tokio = { version = "1.55.0", features = ["fs", "io-util", "rt", "macros", "sync"] }
+
+[lints]
+workspace = true
+
+[features]
+object_store = ["dep:object_store"]
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }

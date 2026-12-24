@@ -1,0 +1,27 @@
+# Example sequencer configuration. Copy to rl-sequencer.toml and edit.
+# See TECHNICAL_DOCUMENTATION.md §20.
+
+[log]
+origin = "results.example.org/log/1"
+# File holding the PRIVATE+KEY+... string from `rl-sequencer keygen`. Keep it readable only by
+# the service user.
+signing_key = "file:./data/log.key"
+batch_interval_ms = 1000
+batch_max = 4096
+max_entry_size = 1024
+
+[storage]
+# Local directory (serve it with a static file server or CDN), or s3://bucket/prefix for
+# S3 / Cloudflare R2 (build with --features s3; credentials from AWS_* environment variables).
+url = "file://./data/public"
+
+[db]
+path = "./data/sequencer.db"
+
+[api]
+listen = "127.0.0.1:8443"
+# SHA-256 of each issuer's bearer token: `rl-sequencer hash-token <token>`.
+token_sha256 = []
+# Serve /checkpoint and /tile/* from this process (development only; use a CDN in production).
+serve_static = true
+wait_timeout_ms = 30000
