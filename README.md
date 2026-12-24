@@ -12,7 +12,8 @@ licences, permits), checkable offline from a QR code.
 |---|---|
 | M0 `rl-merkle`, `rl-note`, `rl-tiles` | Done |
 | M1 Sequencer, storage backends, crash safety | Done (witness cosigning is M3) |
-| M2–M6 | Not started |
+| M2 Issuer registry log, key rotation and revocation, schemas | Done (no admin CLI yet; entries are built with the library) |
+| M3–M6 | Not started |
 
 ## Crates
 
@@ -21,8 +22,10 @@ licences, permits), checkable offline from a QR code.
 | `rl-merkle` | RFC 6962/9162 hashing, tree roots, inclusion and consistency proofs (`no_std`) |
 | `rl-note` | C2SP signed notes, checkpoints, witness cosignatures, checkpoint trust policy (`no_std` without `std` feature) |
 | `rl-tiles` | C2SP `tlog-tiles` paths and encoding, tiles to write per growth step, proofs from tiles (`no_std`) |
+| `rl-entry` | Strict deterministic CBOR, claims (NFC), commitments, `doc_ref`, signed entries (`no_std`) |
+| `rl-registry` | Registry entries (issuers, keys, schemas, suspensions), the rules for applying them, key status at a time (`no_std`) |
 | `rl-storage` | Filesystem (atomic writes), in-memory (fault injection) and S3/R2 (`object_store` feature) backends |
-| `rl-sequencer` | Pending pool (SQLite), batching, tile writing, signed checkpoints, startup consistency checks, HTTP API |
+| `rl-sequencer` | Pending pool (SQLite), batching, tile writing, signed checkpoints, startup consistency checks, HTTP API; document and registry validators; registry follower |
 
 ## Build and test
 
@@ -35,8 +38,8 @@ cargo test --workspace --release
 ```sh
 mkdir -p data
 cargo run -p rl-sequencer -- keygen results.example.org/log/1 data/log.key   # prints the public key
-cargo run -p rl-sequencer -- hash-token my-secret-token                       # put this in token_sha256
-cp config/rl-sequencer.example.toml rl-sequencer.toml                         # edit token_sha256
+cargo run -p rl-sequencer -- hash-token my-secret-token                       # put this in [[api.tokens]]
+cp config/rl-sequencer.example.toml rl-sequencer.toml                         # edit; role = "open" for a quick try
 cargo run -p rl-sequencer -- serve rl-sequencer.toml
 
 curl -H "Authorization: Bearer my-secret-token" --data-binary @entry.cbor \
@@ -47,5 +50,21 @@ curl http://127.0.0.1:8443/checkpoint
 For S3 or Cloudflare R2 storage, build with `--features s3` and set `storage.url = "s3://bucket/prefix"`
 with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` and (for R2) `AWS_ENDPOINT`.
 
-Until M2, the sequencer accepts any entry up to `max_entry_size` from an authenticated client;
-entry and issuer validation arrive with the issuer registry.
+A document log (`role = "document"`) follows a registry log and accepts an entry only if:
+the bearer token belongs to the entry's issuer; the issuer is registered and not suspended; the
+key is registered and active; the signature verifies; the document type is registered; `issued_at`
+is within `max_skew_secs` (unless the type is historic); and any `supersedes` points to an earlier
+entry of the same issuer that is not already superseded or withdrawn. The registry and supersession
+checks run again at integration, so a key revoked while an entry is pending, or two corrections of
+the same document in one batch, are caught.
+
+### Durability
+
+`add-entry?wait=true` answers only after the entry is in a checkpoint, by which point it is
+fsynced. With `wait=false`, a `202` means the entry is in the pending pool and survives a crash
+of the sequencer process, but becomes durable against power loss only when its batch commits
+(within about a second); look it up with `/v1/lookup` before relying on it.
+
+Throughput (M1 target 1,000 entries/s) is measured by an opt-in test:
+`cargo test --release -p rl-sequencer --test throughput -- --ignored --nocapture`
+(about 3,500 entries/s on the development machine, writing tiles to local disk).

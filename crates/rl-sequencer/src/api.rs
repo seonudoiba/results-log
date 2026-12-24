@@ -13,13 +13,15 @@ use rl_merkle::{Hash, leaf_hash};
 use rl_storage::Storage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub struct ApiConfig {
     /// SHA-256 hashes of accepted bearer tokens.
-    pub token_hashes: HashSet<[u8; 32]>,
+    /// SHA-256 of each accepted bearer token, mapped to the principal it authenticates
+    /// (for a document log: the issuer id in hex).
+    pub tokens: HashMap<[u8; 32], String>,
     /// Also serve the log's static files (for development; production uses a CDN).
     pub serve_static: bool,
     /// How long `wait=true` submissions wait for a checkpoint.
@@ -77,17 +79,17 @@ impl From<Error> for ApiError {
     }
 }
 
-fn authorize<S>(st: &AppState<S>, headers: &HeaderMap) -> Result<(), ApiError> {
+fn authorize<S>(st: &AppState<S>, headers: &HeaderMap) -> Result<String, ApiError> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing bearer token".into()))?;
-    if st.cfg.token_hashes.contains(&hash_token(token)) {
-        Ok(())
-    } else {
-        Err(ApiError(StatusCode::UNAUTHORIZED, "unknown token".into()))
-    }
+    st.cfg
+        .tokens
+        .get(&hash_token(token))
+        .cloned()
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "unknown token".into()))
 }
 
 fn b64_hashes(hs: &[Hash]) -> Vec<String> {
@@ -119,8 +121,8 @@ async fn add_entry<S: Storage>(
     Query(p): Query<AddParams>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    authorize(&st, &headers)?;
-    let (outcome, lh) = st.seq.submit(&body)?;
+    let principal = authorize(&st, &headers)?;
+    let (outcome, lh) = st.seq.submit(&body, &principal)?;
     if !p.wait && outcome == Submitted::Pending {
         return Ok((
             StatusCode::ACCEPTED,

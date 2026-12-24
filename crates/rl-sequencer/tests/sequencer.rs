@@ -82,7 +82,7 @@ async fn integrates_and_proves() {
     assert_eq!(seq.latest().size, 0);
 
     for i in 0..1000 {
-        assert_eq!(seq.submit(&entry(i)).unwrap().0, Submitted::Pending);
+        assert_eq!(seq.submit(&entry(i), "test").unwrap().0, Submitted::Pending);
     }
     assert_eq!(seq.integrate_once().await.unwrap(), 1000);
     let p = seq.latest();
@@ -97,7 +97,7 @@ async fn integrates_and_proves() {
 
     // Grow, then prove consistency between the two published sizes.
     for i in 1000..1300 {
-        seq.submit(&entry(i)).unwrap();
+        seq.submit(&entry(i), "test").unwrap();
     }
     seq.integrate_once().await.unwrap();
     let q = seq.latest();
@@ -113,12 +113,18 @@ async fn dedups_entries() {
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(MemStorage::new());
     let seq = open(&dir.path().join("db"), &storage, 4096).await.unwrap();
-    seq.submit(&entry(0)).unwrap();
-    seq.submit(&entry(0)).unwrap();
-    seq.submit(&entry(1)).unwrap();
+    seq.submit(&entry(0), "test").unwrap();
+    seq.submit(&entry(0), "test").unwrap();
+    seq.submit(&entry(1), "test").unwrap();
     assert_eq!(seq.integrate_once().await.unwrap(), 2);
-    assert_eq!(seq.submit(&entry(0)).unwrap().0, Submitted::Integrated(0));
-    assert_eq!(seq.submit(&entry(1)).unwrap().0, Submitted::Integrated(1));
+    assert_eq!(
+        seq.submit(&entry(0), "test").unwrap().0,
+        Submitted::Integrated(0)
+    );
+    assert_eq!(
+        seq.submit(&entry(1), "test").unwrap().0,
+        Submitted::Integrated(1)
+    );
     assert_eq!(seq.integrate_once().await.unwrap(), 0);
     assert_eq!(seq.latest().size, 2);
 }
@@ -128,8 +134,11 @@ async fn rejects_bad_sizes() {
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(MemStorage::new());
     let seq = open(&dir.path().join("db"), &storage, 4096).await.unwrap();
-    assert!(matches!(seq.submit(b""), Err(Error::Rejected(_))));
-    assert!(matches!(seq.submit(&[0u8; 1025]), Err(Error::Rejected(_))));
+    assert!(matches!(seq.submit(b"", "test"), Err(Error::Rejected(_))));
+    assert!(matches!(
+        seq.submit(&[0u8; 1025], "test"),
+        Err(Error::Rejected(_))
+    ));
 }
 
 #[tokio::test]
@@ -138,7 +147,7 @@ async fn batch_max_is_respected() {
     let storage = Arc::new(MemStorage::new());
     let seq = open(&dir.path().join("db"), &storage, 100).await.unwrap();
     for i in 0..250 {
-        seq.submit(&entry(i)).unwrap();
+        seq.submit(&entry(i), "test").unwrap();
     }
     assert_eq!(seq.integrate_once().await.unwrap(), 100);
     assert_eq!(seq.integrate_once().await.unwrap(), 100);
@@ -156,12 +165,12 @@ async fn crash_at_every_write_then_recover() {
         let storage = Arc::new(MemStorage::new());
         let seq = open(&dir.path().join("db"), &storage, 4096).await.unwrap();
         for i in 0..300 {
-            seq.submit(&entry(i)).unwrap();
+            seq.submit(&entry(i), "test").unwrap();
         }
         seq.integrate_once().await.unwrap();
         let before = storage.put_count();
         for i in 300..900 {
-            seq.submit(&entry(i)).unwrap();
+            seq.submit(&entry(i), "test").unwrap();
         }
         seq.integrate_once().await.unwrap();
         storage.put_count() - before
@@ -175,11 +184,11 @@ async fn crash_at_every_write_then_recover() {
         {
             let seq = open(&db, &storage, 4096).await.unwrap();
             for i in 0..300 {
-                seq.submit(&entry(i)).unwrap();
+                seq.submit(&entry(i), "test").unwrap();
             }
             seq.integrate_once().await.unwrap();
             for i in 300..900 {
-                seq.submit(&entry(i)).unwrap();
+                seq.submit(&entry(i), "test").unwrap();
             }
             storage.fail_after(fail_at);
             assert!(seq.integrate_once().await.is_err(), "fail_at {fail_at}");
@@ -202,7 +211,7 @@ async fn refuses_wrong_database() {
     {
         let seq = open(&dir.path().join("db1"), &storage, 4096).await.unwrap();
         for i in 0..10 {
-            seq.submit(&entry(i)).unwrap();
+            seq.submit(&entry(i), "test").unwrap();
         }
         seq.integrate_once().await.unwrap();
     }
@@ -221,7 +230,7 @@ async fn refuses_tampered_tiles() {
     {
         let seq = open(&db, &storage, 4096).await.unwrap();
         for i in 0..10 {
-            seq.submit(&entry(i)).unwrap();
+            seq.submit(&entry(i), "test").unwrap();
         }
         seq.integrate_once().await.unwrap();
     }

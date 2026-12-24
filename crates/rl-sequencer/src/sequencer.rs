@@ -10,9 +10,10 @@
 //! A crash before step 3 leaves the entries pending; the next batch rewrites the same tiles
 //! with the same contents. A crash after step 3 is repaired by republishing the checkpoint.
 
-use crate::db::{CommitError, Db, State};
+use crate::db::{BatchOutcome, CommitError, Db, State};
 use crate::edge::Edge;
-use crate::proofs::with_tiles;
+use crate::proofs::{read_entries, with_tiles};
+pub use crate::validate::{AcceptAll, BatchCheck, EntryValidator, MetaView};
 use futures::StreamExt;
 use rl_merkle::{EMPTY_ROOT, Hash, leaf_hash, tree_hash};
 use rl_note::{Checkpoint, Note, Signer, Verifier};
@@ -24,17 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
-/// Checks an entry before it is accepted into the pending pool.
-pub trait EntryValidator: Send + Sync + 'static {
-    fn validate(&self, entry: &[u8]) -> Result<(), String>;
-}
-
-/// Accepts any entry within the size limit. Used until the issuer registry (M2) is in place.
-pub struct AcceptAll;
-
-impl EntryValidator for AcceptAll {
-    fn validate(&self, _entry: &[u8]) -> Result<(), String> {
-        Ok(())
+impl MetaView for Db {
+    fn meta(&self, index: u64) -> Option<Vec<u8>> {
+        // A database error here fails closed: the validator sees "no such entry".
+        Db::meta(self, index).ok().flatten()
     }
 }
 
@@ -178,6 +172,14 @@ impl<S: Storage> Sequencer<S> {
                 state.size
             )));
         }
+        if validator.needs_replay() && state.size > 0 {
+            let entries = read_entries(&storage, 0, state.size, state.size)
+                .await
+                .map_err(|e| Error::Fatal(format!("replaying the log for the validator: {e}")))?;
+            for (i, e) in entries.iter().enumerate() {
+                validator.committed(i as u64, e);
+            }
+        }
         let verifier = signer.verifier();
         let remote = match storage.get("checkpoint").await? {
             Some(b) => Some(read_own_checkpoint(&b, &verifier, &cfg.origin)?),
@@ -261,8 +263,8 @@ impl<S: Storage> Sequencer<S> {
         self.inner.published.borrow().clone()
     }
 
-    /// Validates an entry and adds it to the pending pool.
-    pub fn submit(&self, entry: &[u8]) -> Result<(Submitted, Hash), Error> {
+    /// Validates an entry from an authenticated `principal` and adds it to the pending pool.
+    pub fn submit(&self, entry: &[u8], principal: &str) -> Result<(Submitted, Hash), Error> {
         let cfg = &self.inner.cfg;
         if entry.is_empty() || entry.len() > cfg.max_entry_size {
             return Err(Error::Rejected(format!(
@@ -272,7 +274,7 @@ impl<S: Storage> Sequencer<S> {
         }
         self.inner
             .validator
-            .validate(entry)
+            .precheck(entry, principal)
             .map_err(Error::Rejected)?;
         let lh = leaf_hash(entry);
         let db = self.inner.db.lock().unwrap();
@@ -301,6 +303,9 @@ impl<S: Storage> Sequencer<S> {
             {
                 return Ok((i, p));
             }
+            if let Some(r) = self.inner.db.lock().unwrap().rejected_reason(leaf_hash)? {
+                return Err(Error::Rejected(r));
+            }
             rx.changed().await.map_err(|_| Error::Shutdown)?;
         }
     }
@@ -322,23 +327,36 @@ impl<S: Storage> Sequencer<S> {
         }
         let old = edge.size();
         let mut next = edge.clone();
-        let mut done = Vec::with_capacity(batch.len());
-        let mut integrated = Vec::with_capacity(batch.len());
+        let mut out = BatchOutcome::default();
+        let mut entries = Vec::new();
         let mut seen = HashSet::new();
         {
             let db = inner.db.lock().unwrap();
+            let mut checker = inner.validator.begin_batch(&*db);
             for row in batch {
-                done.push(row.id);
+                out.done.push(row.id);
                 if !seen.insert(row.leaf_hash) || db.integrated_index(&row.leaf_hash)?.is_some() {
                     continue; // duplicate of an entry already in the log
                 }
-                let i = next.push(row.entry);
-                integrated.push((row.leaf_hash, i));
+                match checker.check(next.size(), &row.entry) {
+                    Ok(meta) => {
+                        out.meta.extend(meta);
+                        let i = next.push(row.entry.clone());
+                        out.integrated.push((row.leaf_hash, i));
+                        entries.push(row.entry);
+                    }
+                    Err(reason) => {
+                        tracing::info!(leaf_hash = %hex::encode(row.leaf_hash), %reason, "entry rejected at integration");
+                        out.rejected.push((row.leaf_hash, reason));
+                    }
+                }
             }
         }
         let new = next.size();
         if new == old {
-            inner.db.lock().unwrap().drop_pending(&done)?;
+            inner.db.lock().unwrap().drop_pending(&out)?;
+            // Wake waiters so rejected submitters hear about it.
+            inner.published.send_modify(|_| {});
             return Ok(0);
         }
 
@@ -366,12 +384,7 @@ impl<S: Storage> Sequencer<S> {
         }
 
         let root = tree_hash(&next, new).map_err(|e| Error::Fatal(e.to_string()))?;
-        match inner
-            .db
-            .lock()
-            .unwrap()
-            .commit_batch(&done, &integrated, new, &root)
-        {
+        match inner.db.lock().unwrap().commit_batch(&out, new, &root) {
             Ok(()) => {}
             Err(CommitError::Db(e)) => return Err(e.into()),
             Err(CommitError::RootConflict { size }) => {
@@ -379,6 +392,9 @@ impl<S: Storage> Sequencer<S> {
                     "refusing to record a second root for size {size}"
                 )));
             }
+        }
+        for (k, e) in entries.iter().enumerate() {
+            inner.validator.committed(old + k as u64, e);
         }
         next.trim();
         *edge = next;
@@ -388,8 +404,13 @@ impl<S: Storage> Sequencer<S> {
             checkpoint: None,
         };
         self.publish(&state).await?;
-        tracing::info!(size = new, added = integrated.len(), "integrated batch");
-        Ok(integrated.len())
+        tracing::info!(
+            size = new,
+            added = out.integrated.len(),
+            rejected = out.rejected.len(),
+            "integrated batch"
+        );
+        Ok(out.integrated.len())
     }
 
     /// Signs and publishes the checkpoint for `state`.

@@ -6,7 +6,7 @@ use rl_sequencer::api::{self, ApiConfig};
 use rl_sequencer::db::Db;
 use rl_sequencer::{AcceptAll, Sequencer, SequencerConfig};
 use rl_storage::MemStorage;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ async fn start() -> (String, Signer, tempfile::TempDir) {
     let app = api::router(
         seq.clone(),
         ApiConfig {
-            token_hashes: HashSet::from([api::hash_token(TOKEN)]),
+            tokens: HashMap::from([(api::hash_token(TOKEN), "issuer-1".to_string())]),
             serve_static: true,
             wait_timeout: Duration::from_secs(10),
         },

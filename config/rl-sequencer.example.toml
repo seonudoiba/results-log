@@ -1,11 +1,19 @@
-# Example sequencer configuration. Copy to rl-sequencer.toml and edit.
-# See TECHNICAL_DOCUMENTATION.md §20.
+# Example configuration for a document log. Copy to rl-sequencer.toml and edit.
+# See TECHNICAL_DOCUMENTATION.md §20. A registry log uses the same file with role = "registry"
+# (see the commented block at the end).
 
 [log]
 origin = "results.example.org/log/1"
+# "document": entries are checked against the issuer registry.
+# "registry": this is the issuer registry log.
+# "open":     accept anything (development only).
+role = "document"
 # File holding the PRIVATE+KEY+... string from `rl-sequencer keygen`. Keep it readable only by
 # the service user.
 signing_key = "file:./data/log.key"
+# Entries whose issued_at is further than this from the sequencer's clock are refused,
+# unless their document type is registered as historic.
+max_skew_secs = 86400
 batch_interval_ms = 1000
 batch_max = 4096
 max_entry_size = 1024
@@ -18,10 +26,42 @@ url = "file://./data/public"
 [db]
 path = "./data/sequencer.db"
 
+[registry]
+# Hex Ed25519 public keys of the registration authorities.
+authority_keys = ["<64 hex digits>"]
+# Where the registry log's public files are, and its checkpoint key.
+url = "file://./data/registry-public"
+origin = "registry.example.org/log/1"
+vkey = "registry.example.org/log/1+<hash>+<base64>"
+refresh_ms = 10000
+
 [api]
 listen = "127.0.0.1:8443"
-# SHA-256 of each issuer's bearer token: `rl-sequencer hash-token <token>`.
-token_sha256 = []
 # Serve /checkpoint and /tile/* from this process (development only; use a CDN in production).
 serve_static = true
 wait_timeout_ms = 30000
+
+# One block per issuer. sha256 from `rl-sequencer hash-token <token>`; principal is the
+# issuer id in hex (16 hex digits). An issuer's token only lets it submit its own entries.
+[[api.tokens]]
+sha256 = "<64 hex digits>"
+principal = "554e494c41473031"
+
+# --- Registry log ------------------------------------------------------------------------------
+# [log]
+# origin = "registry.example.org/log/1"
+# role = "registry"
+# signing_key = "file:./data/registry.key"
+# max_skew_secs = 3600
+# max_entry_size = 2048
+# [storage]
+# url = "file://./data/registry-public"
+# [db]
+# path = "./data/registry.db"
+# [registry]
+# authority_keys = ["<64 hex digits>"]
+# [api]
+# listen = "127.0.0.1:8444"
+# [[api.tokens]]
+# sha256 = "<authority operator token hash>"
+# principal = "authority"

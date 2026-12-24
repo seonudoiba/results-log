@@ -9,8 +9,11 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod edge;
+pub mod follow;
 pub mod proofs;
 pub mod sequencer;
+pub mod validate;
+pub mod validators;
 
 pub use sequencer::{
     AcceptAll, EntryValidator, Error, Published, Sequencer, SequencerConfig, Submitted,

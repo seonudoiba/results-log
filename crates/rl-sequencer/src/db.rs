@@ -41,6 +41,30 @@ impl From<DbError> for CommitError {
     }
 }
 
+/// What happened to one batch of pending rows.
+#[derive(Debug, Default)]
+pub struct BatchOutcome {
+    /// Pending row ids processed (integrated, duplicate or rejected).
+    pub done: Vec<i64>,
+    pub integrated: Vec<(Hash, u64)>,
+    /// Validator metadata to store, by index.
+    pub meta: Vec<(u64, Vec<u8>)>,
+    pub rejected: Vec<(Hash, String)>,
+}
+
+fn finish_pending(tx: &rusqlite::Transaction<'_>, b: &BatchOutcome) -> rusqlite::Result<()> {
+    let mut del = tx.prepare_cached("DELETE FROM pending WHERE id = ?1")?;
+    for id in &b.done {
+        del.execute(params![id])?;
+    }
+    let mut rej =
+        tx.prepare_cached("INSERT OR REPLACE INTO rejected (leaf_hash, reason) VALUES (?1, ?2)")?;
+    for (h, r) in &b.rejected {
+        rej.execute(params![&h[..], r])?;
+    }
+    Ok(())
+}
+
 fn hash_from(v: Vec<u8>) -> rusqlite::Result<Hash> {
     v.try_into().map_err(|_| {
         rusqlite::Error::InvalidColumnType(0, "hash".into(), rusqlite::types::Type::Blob)
@@ -62,7 +86,10 @@ impl Db {
     fn init(conn: Connection) -> rusqlite::Result<Self> {
         conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        // Submissions are written with NORMAL: durable against a process crash, and made durable
+        // against power loss by the next FULL commit (fsync of the WAL covers earlier frames).
+        // Every state change that leads to signing goes through `durably` (FULL).
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_millis(0))?;
         conn.execute_batch(
             "BEGIN EXCLUSIVE;
@@ -86,6 +113,14 @@ impl Db {
                  size INTEGER PRIMARY KEY,
                  root BLOB NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS meta (
+                 idx  INTEGER PRIMARY KEY,
+                 data BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS rejected (
+                 leaf_hash BLOB PRIMARY KEY,
+                 reason    TEXT NOT NULL
+             ) WITHOUT ROWID;
              COMMIT;",
         )?;
         Ok(Self { conn })
@@ -128,10 +163,16 @@ impl Db {
 
     /// Adds an entry to the pending pool. Returns false if it was already pending.
     pub fn add_pending(&self, leaf_hash: &Hash, entry: &[u8], now: u64) -> rusqlite::Result<bool> {
-        let n = self.conn.execute(
-            "INSERT OR IGNORE INTO pending (leaf_hash, entry, received_at) VALUES (?1, ?2, ?3)",
-            params![&leaf_hash[..], entry, now as i64],
-        )?;
+        let tx = self.conn.unchecked_transaction()?;
+        // A resubmission gets a fresh chance (the registry may have changed).
+        tx.prepare_cached("DELETE FROM rejected WHERE leaf_hash = ?1")?
+            .execute(params![&leaf_hash[..]])?;
+        let n = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO pending (leaf_hash, entry, received_at) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![&leaf_hash[..], entry, now as i64])?;
+        tx.commit()?;
         Ok(n == 1)
     }
 
@@ -160,8 +201,28 @@ impl Db {
     /// tree to `(size, root)`. Refuses if a different root was ever recorded for `size`.
     pub fn commit_batch(
         &mut self,
-        done: &[i64],
-        integrated: &[(Hash, u64)],
+        b: &BatchOutcome,
+        size: u64,
+        root: &Hash,
+    ) -> Result<(), CommitError> {
+        self.durably(|db| db.commit_batch_inner(b, size, root))
+    }
+
+    /// Runs `f` with `synchronous = FULL`, so its commit is fsynced before returning, then
+    /// goes back to NORMAL.
+    fn durably<T, E: From<rusqlite::Error>>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        let r = f(self);
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        r
+    }
+
+    fn commit_batch_inner(
+        &mut self,
+        b: &BatchOutcome,
         size: u64,
         root: &Hash,
     ) -> Result<(), CommitError> {
@@ -179,16 +240,18 @@ impl Db {
             return Err(CommitError::RootConflict { size });
         }
         {
-            let mut del = tx.prepare_cached("DELETE FROM pending WHERE id = ?1")?;
-            for id in done {
-                del.execute(params![id])?;
-            }
             let mut ins =
                 tx.prepare_cached("INSERT INTO integrated (leaf_hash, idx) VALUES (?1, ?2)")?;
-            for (h, i) in integrated {
+            for (h, i) in &b.integrated {
                 ins.execute(params![&h[..], *i as i64])?;
             }
+            let mut meta =
+                tx.prepare_cached("INSERT OR REPLACE INTO meta (idx, data) VALUES (?1, ?2)")?;
+            for (i, d) in &b.meta {
+                meta.execute(params![*i as i64, d])?;
+            }
         }
+        finish_pending(&tx, b)?;
         tx.execute(
             "INSERT OR IGNORE INTO signed_roots (size, root) VALUES (?1, ?2)",
             params![size as i64, &root[..]],
@@ -201,16 +264,37 @@ impl Db {
         Ok(())
     }
 
-    /// Removes pending rows that turned out to be duplicates of integrated entries.
-    pub fn drop_pending(&mut self, ids: &[i64]) -> rusqlite::Result<()> {
+    /// Removes processed pending rows (duplicates and rejections) when nothing was integrated.
+    pub fn drop_pending(&mut self, b: &BatchOutcome) -> rusqlite::Result<()> {
+        self.durably(|db| db.drop_pending_inner(b))
+    }
+
+    fn drop_pending_inner(&mut self, b: &BatchOutcome) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
-        {
-            let mut del = tx.prepare_cached("DELETE FROM pending WHERE id = ?1")?;
-            for id in ids {
-                del.execute(params![id])?;
-            }
-        }
+        finish_pending(&tx, b)?;
         tx.commit()
+    }
+
+    /// Validator metadata stored for an integrated index.
+    pub fn meta(&self, idx: u64) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT data FROM meta WHERE idx = ?1",
+                params![idx as i64],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Why a pending entry was rejected at integration, if it was.
+    pub fn rejected_reason(&self, leaf_hash: &Hash) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT reason FROM rejected WHERE leaf_hash = ?1",
+                params![&leaf_hash[..]],
+                |r| r.get(0),
+            )
+            .optional()
     }
 
     /// The root recorded as signed for `size`, if any.

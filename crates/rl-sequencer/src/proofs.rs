@@ -81,3 +81,71 @@ where
     let reader = TileHashReader::new(size, &fetched);
     f(&reader).map_err(|e| e.to_string())
 }
+
+/// Reads entries `[from, to)` of a tree of `size` from the entry bundles in storage.
+///
+/// Bundles are not authenticated here: callers must check the entries against a signed root
+/// (as [`crate::follow`] does), or trust their own storage (as the sequencer does on replay).
+pub async fn read_entries<S: Storage>(
+    storage: &S,
+    from: u64,
+    to: u64,
+    size: u64,
+) -> std::io::Result<Vec<Vec<u8>>> {
+    let bad = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
+    let mut out = Vec::with_capacity(to.saturating_sub(from) as usize);
+    if from >= to {
+        return Ok(out);
+    }
+    if to > size {
+        return Err(bad(format!(
+            "entries up to {to} requested from a tree of {size}"
+        )));
+    }
+    for n in from / TILE_WIDTH..=(to - 1) / TILE_WIDTH {
+        let t = rl_tiles::tile_at(0, n, size).expect("bundle within size");
+        let data = match storage.get(&t.entries_path()).await? {
+            Some(d) => rl_tiles::decode_entry_bundle(t, &d),
+            None => {
+                // The partial bundle may have been superseded by a wider or full one.
+                let full = Tile {
+                    width: TILE_WIDTH as u16,
+                    ..t
+                };
+                let d = storage.get(&full.entries_path()).await?.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("entry bundle {} not in storage", t.entries_path()),
+                    )
+                })?;
+                let mut all = Vec::new();
+                let mut rest = &d[..];
+                while rest.len() >= 2 && all.len() < t.width as usize {
+                    let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                    if rest.len() < 2 + len {
+                        break;
+                    }
+                    all.push(rest[2..2 + len].to_vec());
+                    rest = &rest[2 + len..];
+                }
+                if all.len() == t.width as usize {
+                    Ok(all)
+                } else {
+                    Err(ReadError(format!(
+                        "bundle {} too short",
+                        full.entries_path()
+                    )))
+                }
+            }
+        }
+        .map_err(|e| bad(e.0))?;
+        let base = n * TILE_WIDTH;
+        for (j, e) in data.into_iter().enumerate() {
+            let i = base + j as u64;
+            if i >= from && i < to {
+                out.push(e);
+            }
+        }
+    }
+    Ok(out)
+}

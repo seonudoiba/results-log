@@ -10,6 +10,8 @@ axum = "0.8.9"
 base64 = "0.23.1"
 futures = "0.3.34"
 hex = "0.4.3"
+rl-entry = { path = "../rl-entry" }
+rl-registry = { path = "../rl-registry" }
 rl-merkle = { version = "0.1.0", path = "../rl-merkle" }
 rl-note = { version = "0.1.0", path = "../rl-note" }
 rl-storage = { version = "0.1.0", path = "../rl-storage" }

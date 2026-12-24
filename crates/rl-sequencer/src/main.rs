@@ -2,18 +2,22 @@
 //!
 //! ```text
 //! rl-sequencer keygen <origin> <key-file>   generate a log signing key (prints the public key)
-//! rl-sequencer hash-token <token>           print the SHA-256 to put in api.token_sha256
+//! rl-sequencer hash-token <token>           print the SHA-256 for an [[api.tokens]] entry
 //! rl-sequencer serve <config.toml>          run the sequencer and API
 //! ```
 
-use rl_note::{Algorithm, Signer};
+use rl_note::{Algorithm, CheckpointPolicy, Signer, Verifier};
+use rl_registry::Registry;
 use rl_sequencer::api::{self, ApiConfig};
-use rl_sequencer::config::Config;
+use rl_sequencer::config::{Config, RegistrySection, Role};
 use rl_sequencer::db::Db;
-use rl_sequencer::{AcceptAll, Sequencer, SequencerConfig};
+use rl_sequencer::follow::RegistryFollower;
+use rl_sequencer::validators::{DocumentValidator, RegistryValidator, system_clock};
+use rl_sequencer::{AcceptAll, EntryValidator, Sequencer, SequencerConfig};
 use rl_storage::{CachePolicy, FsStorage, Storage};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::process::ExitCode;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// Either backend, chosen by the configured URL.
@@ -56,6 +60,23 @@ fn open_storage(url: &str) -> Result<AnyStorage, String> {
     ))
 }
 
+fn authority_keys(r: &RegistrySection) -> Result<Vec<[u8; 32]>, String> {
+    let keys = r
+        .authority_keys
+        .iter()
+        .map(|k| {
+            hex::decode(k)
+                .ok()
+                .and_then(|v| v.try_into().ok())
+                .ok_or_else(|| format!("bad authority key {k:?}: want 64 hex digits"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if keys.is_empty() {
+        return Err("[registry] authority_keys is empty".into());
+    }
+    Ok(keys)
+}
+
 fn read_signer(spec: &str) -> Result<Signer, String> {
     let path = spec
         .strip_prefix("file:")
@@ -78,24 +99,65 @@ async fn serve(config_path: &str) -> Result<(), String> {
         batch_max: cfg.log.batch_max,
         max_entry_size: cfg.log.max_entry_size,
     };
-    let seq = Sequencer::open(seq_cfg, db, storage, signer, Box::new(AcceptAll))
+    let clock = system_clock();
+    let mut follower_task = None;
+    let validator: Box<dyn EntryValidator> = match cfg.log.role {
+        Role::Open => {
+            tracing::warn!("role = \"open\": accepting any entry (development only)");
+            Box::new(AcceptAll)
+        }
+        Role::Registry => {
+            let r = cfg
+                .registry
+                .as_ref()
+                .ok_or("role = \"registry\" needs a [registry] section")?;
+            let state = Arc::new(RwLock::new(Registry::new(authority_keys(r)?)));
+            Box::new(RegistryValidator::new(state, cfg.log.max_skew_secs, clock))
+        }
+        Role::Document => {
+            let r = cfg
+                .registry
+                .as_ref()
+                .ok_or("role = \"document\" needs a [registry] section")?;
+            let (url, origin, vkey) = match (&r.url, &r.origin, &r.vkey) {
+                (Some(u), Some(o), Some(v)) => (u, o, v),
+                _ => return Err("[registry] needs url, origin and vkey for a document log".into()),
+            };
+            let policy = CheckpointPolicy {
+                origin: origin.clone(),
+                log_key: Verifier::from_vkey(vkey).map_err(|e| format!("registry vkey: {e}"))?,
+                witnesses: vec![],
+                witnesses_required: 0,
+            };
+            let state = Arc::new(RwLock::new(Registry::new(authority_keys(r)?)));
+            let mut follower = RegistryFollower::new(open_storage(url)?, policy, state.clone());
+            let size = follower.refresh().await.map_err(|e| e.to_string())?;
+            tracing::info!(size, "registry loaded");
+            follower_task = Some(follower.run(Duration::from_millis(r.refresh_ms)));
+            Box::new(DocumentValidator::new(state, cfg.log.max_skew_secs, clock))
+        }
+    };
+    let seq = Sequencer::open(seq_cfg, db, storage, signer, validator)
         .await
         .map_err(|e| e.to_string())?;
-    let mut token_hashes = HashSet::new();
-    for t in &cfg.api.token_sha256 {
-        let h: [u8; 32] = hex::decode(t)
+    if let Some(f) = follower_task {
+        tokio::spawn(f);
+    }
+    let mut tokens = HashMap::new();
+    for t in &cfg.api.tokens {
+        let h: [u8; 32] = hex::decode(&t.sha256)
             .ok()
             .and_then(|v| v.try_into().ok())
-            .ok_or_else(|| format!("bad token_sha256 {t:?}"))?;
-        token_hashes.insert(h);
+            .ok_or_else(|| format!("bad token sha256 {:?}", t.sha256))?;
+        tokens.insert(h, t.principal.clone());
     }
-    if token_hashes.is_empty() {
-        tracing::warn!("no api.token_sha256 configured: nobody can submit entries");
+    if tokens.is_empty() {
+        tracing::warn!("no [[api.tokens]] configured: nobody can submit entries");
     }
     let app = api::router(
         seq.clone(),
         ApiConfig {
-            token_hashes,
+            tokens,
             serve_static: cfg.api.serve_static,
             wait_timeout: Duration::from_millis(cfg.api.wait_timeout_ms),
         },
