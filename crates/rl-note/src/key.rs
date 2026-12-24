@@ -65,7 +65,12 @@ impl Verifier {
         if !valid_name(name) {
             return Err(Error::BadKey("invalid name"));
         }
-        Ok(Self { key_hash: key_hash(name, alg, key.as_bytes()), name: name.into(), alg, key })
+        Ok(Self {
+            key_hash: key_hash(name, alg, key.as_bytes()),
+            name: name.into(),
+            alg,
+            key,
+        })
     }
 
     /// Parses a verifier key string.
@@ -114,18 +119,18 @@ impl Verifier {
 
     /// Verifies `sig` (the bytes after the key hash) over `text`.
     /// Returns the cosignature timestamp for [`Algorithm::Cosignature`].
-    pub fn verify(&self, text: &[u8], sig: &[u8]) -> Result<Option<u64>, ()> {
+    pub fn verify(&self, text: &[u8], sig: &[u8]) -> Result<Option<u64>, BadSignature> {
         match self.alg {
             Algorithm::Ed25519 => {
-                let s: &[u8; 64] = sig.try_into().map_err(|_| ())?;
+                let s: &[u8; 64] = sig.try_into().map_err(|_| BadSignature)?;
                 self.key
                     .verify_strict(text, &Signature::from_bytes(s))
                     .map(|_| None)
-                    .map_err(|_| ())
+                    .map_err(|_| BadSignature)
             }
             Algorithm::Cosignature => {
                 if sig.len() != 72 {
-                    return Err(());
+                    return Err(BadSignature);
                 }
                 let ts = u64::from_be_bytes(sig[..8].try_into().unwrap());
                 let s: &[u8; 64] = sig[8..].try_into().unwrap();
@@ -133,11 +138,23 @@ impl Verifier {
                 self.key
                     .verify_strict(&msg, &Signature::from_bytes(s))
                     .map(|_| Some(ts))
-                    .map_err(|_| ())
+                    .map_err(|_| BadSignature)
             }
         }
     }
 }
+
+/// A signature that does not verify.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadSignature;
+
+impl core::fmt::Display for BadSignature {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("signature does not verify")
+    }
+}
+
+impl core::error::Error for BadSignature {}
 
 /// A private key that signs notes.
 #[derive(Clone)]
@@ -166,7 +183,12 @@ impl Signer {
         }
         let key = SigningKey::from_bytes(seed);
         let key_hash = key_hash(name, alg, key.verifying_key().as_bytes());
-        Ok(Self { name: name.into(), key_hash, alg, key })
+        Ok(Self {
+            name: name.into(),
+            key_hash,
+            alg,
+            key,
+        })
     }
 
     /// Generates a new key from the OS random source.
@@ -181,7 +203,9 @@ impl Signer {
 
     /// Parses a signer key string.
     pub fn from_skey(s: &str) -> Result<Self, Error> {
-        let rest = s.strip_prefix("PRIVATE+KEY+").ok_or(Error::BadKey("missing PRIVATE+KEY+"))?;
+        let rest = s
+            .strip_prefix("PRIVATE+KEY+")
+            .ok_or(Error::BadKey("missing PRIVATE+KEY+"))?;
         let mut parts = rest.splitn(3, '+');
         let (name, hash, key) = match (parts.next(), parts.next(), parts.next()) {
             (Some(n), Some(h), Some(k)) => (n, h, k),
@@ -194,7 +218,9 @@ impl Signer {
         let raw = B64.decode(key).map_err(|_| Error::BadKey("bad base64"))?;
         let (alg, seed) = raw.split_first().ok_or(Error::BadKey("empty key"))?;
         let alg = Algorithm::from_byte(*alg)?;
-        let seed: &[u8; 32] = seed.try_into().map_err(|_| Error::BadKey("bad key length"))?;
+        let seed: &[u8; 32] = seed
+            .try_into()
+            .map_err(|_| Error::BadKey("bad key length"))?;
         let s = Self::from_seed(name, alg, seed)?;
         if s.key_hash != hash {
             return Err(Error::BadKey("key hash does not match"));
@@ -207,7 +233,12 @@ impl Signer {
         let mut raw = Vec::with_capacity(33);
         raw.push(self.alg as u8);
         raw.extend_from_slice(&self.key.to_bytes());
-        format!("PRIVATE+KEY+{}+{:08x}+{}", self.name, self.key_hash, B64.encode(raw))
+        format!(
+            "PRIVATE+KEY+{}+{:08x}+{}",
+            self.name,
+            self.key_hash,
+            B64.encode(raw)
+        )
     }
 
     pub fn name(&self) -> &str {
@@ -241,7 +272,9 @@ impl Signer {
                 out.extend_from_slice(&sig.to_bytes());
                 Ok(out)
             }
-            (Algorithm::Ed25519, Some(_)) => Err(Error::BadKey("Ed25519 note keys take no timestamp")),
+            (Algorithm::Ed25519, Some(_)) => {
+                Err(Error::BadKey("Ed25519 note keys take no timestamp"))
+            }
             (Algorithm::Cosignature, None) => Err(Error::BadKey("cosignature needs a timestamp")),
         }
     }

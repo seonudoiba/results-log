@@ -149,7 +149,9 @@ pub fn range_hash<R: HashReader + ?Sized>(r: &R, lo: u64, hi: u64) -> Result<Has
     let ids = subtrees(lo, hi);
     let hashes = r.read_hashes(&ids)?;
     if hashes.len() != ids.len() {
-        return Err(Error::Read(ReadError("reader returned wrong number of hashes".into())));
+        return Err(Error::Read(ReadError(
+            "reader returned wrong number of hashes".into(),
+        )));
     }
     Ok(fold_right(&hashes))
 }
@@ -251,7 +253,9 @@ fn hashes_for_ranges<R: HashReader + ?Sized>(
     }
     let hashes = r.read_hashes(&ids)?;
     if hashes.len() != ids.len() {
-        return Err(Error::Read(ReadError("reader returned wrong number of hashes".into())));
+        return Err(Error::Read(ReadError(
+            "reader returned wrong number of hashes".into(),
+        )));
     }
     let mut out = Vec::with_capacity(ranges.len());
     let mut at = 0;
@@ -331,11 +335,19 @@ pub fn verify_consistency(
         if !proof.is_empty() {
             return Err(Error::WrongProofLength);
         }
-        return if old_root == new_root { Ok(()) } else { Err(Error::RootMismatch) };
+        return if old_root == new_root {
+            Ok(())
+        } else {
+            Err(Error::RootMismatch)
+        };
     }
     if old == 0 {
         // Every tree extends the empty tree.
-        return if proof.is_empty() { Ok(()) } else { Err(Error::WrongProofLength) };
+        return if proof.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::WrongProofLength)
+        };
     }
     if proof.is_empty() {
         return Err(Error::WrongProofLength);
@@ -428,12 +440,17 @@ impl MemoryTree {
 
     /// Stored hash `id`, if present.
     pub fn get(&self, id: NodeId) -> Option<Hash> {
-        self.levels.get(id.level as usize)?.get(id.index as usize).copied()
+        self.levels
+            .get(id.level as usize)?
+            .get(id.index as usize)
+            .copied()
     }
 
     /// All stored hashes at `level`.
     pub fn level(&self, level: u8) -> &[Hash] {
-        self.levels.get(level as usize).map_or(&[], |v| v.as_slice())
+        self.levels
+            .get(level as usize)
+            .map_or(&[], |v| v.as_slice())
     }
 }
 

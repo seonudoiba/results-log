@@ -7,9 +7,9 @@
 //! [extension lines]
 //! ```
 
+use crate::Error;
 use crate::key::{Algorithm, Verifier};
 use crate::note::Note;
-use crate::Error;
 use alloc::string::String;
 use alloc::vec::Vec;
 use base64::Engine;
@@ -27,14 +27,24 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     pub fn new(origin: &str, size: u64, root: Hash) -> Self {
-        Self { origin: origin.into(), size, root, extensions: Vec::new() }
+        Self {
+            origin: origin.into(),
+            size,
+            root,
+            extensions: Vec::new(),
+        }
     }
 
     /// Parses a checkpoint body (the note text).
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let body = text.strip_suffix('\n').ok_or(Error::BadCheckpoint("must end with a newline"))?;
+        let body = text
+            .strip_suffix('\n')
+            .ok_or(Error::BadCheckpoint("must end with a newline"))?;
         let mut lines = body.split('\n');
-        let origin = lines.next().filter(|l| !l.is_empty()).ok_or(Error::BadCheckpoint("origin"))?;
+        let origin = lines
+            .next()
+            .filter(|l| !l.is_empty())
+            .ok_or(Error::BadCheckpoint("origin"))?;
         let size = lines.next().ok_or(Error::BadCheckpoint("size"))?;
         if size.is_empty()
             || !size.bytes().all(|b| b.is_ascii_digit())
@@ -59,12 +69,22 @@ impl Checkpoint {
         if origin.chars().any(|c| c.is_control()) {
             return Err(Error::BadCheckpoint("origin"));
         }
-        Ok(Self { origin: origin.into(), size, root, extensions })
+        Ok(Self {
+            origin: origin.into(),
+            size,
+            root,
+            extensions,
+        })
     }
 
     /// The note text.
     pub fn to_text(&self) -> String {
-        let mut s = alloc::format!("{}\n{}\n{}\n", self.origin, self.size, B64.encode(self.root));
+        let mut s = alloc::format!(
+            "{}\n{}\n{}\n",
+            self.origin,
+            self.size,
+            B64.encode(self.root)
+        );
         for e in &self.extensions {
             s.push_str(e);
             s.push('\n');
@@ -138,6 +158,9 @@ impl CheckpointPolicy {
                 found: cosignatures.len(),
             });
         }
-        Ok(VerifiedCheckpoint { checkpoint, cosignatures })
+        Ok(VerifiedCheckpoint {
+            checkpoint,
+            cosignatures,
+        })
     }
 }

@@ -1,7 +1,8 @@
 use rl_note::*;
 
 // Example from the Go reference implementation (golang.org/x/mod/sumdb/note docs).
-const GO_SKEY: &str = "PRIVATE+KEY+PeterNeumann+c74f20a3+AYEKFALVFGyNhPJEMzD1QIDr+Y7hfZx09iUvxdXHKDFz";
+const GO_SKEY: &str =
+    "PRIVATE+KEY+PeterNeumann+c74f20a3+AYEKFALVFGyNhPJEMzD1QIDr+Y7hfZx09iUvxdXHKDFz";
 const GO_VKEY: &str = "PeterNeumann+c74f20a3+ARpc2QcUPDhMQegwxbzhKqiBfsVkmqq/LDE4izWy10TW";
 const GO_TEXT: &str = "If you think cryptography is the answer to your problem,\n\
                        then you don't know what your problem is.\n";
@@ -25,7 +26,9 @@ fn go_vector_signature() {
     assert_eq!(note.to_string(), expected);
 
     let parsed = Note::parse(&expected).unwrap();
-    let opened = parsed.open(&[Verifier::from_vkey(GO_VKEY).unwrap()]).unwrap();
+    let opened = parsed
+        .open(&[Verifier::from_vkey(GO_VKEY).unwrap()])
+        .unwrap();
     assert_eq!(opened.text, GO_TEXT);
     assert_eq!(opened.verified.len(), 1);
 }
@@ -33,9 +36,15 @@ fn go_vector_signature() {
 #[test]
 fn rejects_bad_keys() {
     // Wrong hash.
-    assert!(Verifier::from_vkey("PeterNeumann+c74f20a4+ARpc2QcUPDhMQegwxbzhKqiBfsVkmqq/LDE4izWy10TW").is_err());
+    assert!(
+        Verifier::from_vkey("PeterNeumann+c74f20a4+ARpc2QcUPDhMQegwxbzhKqiBfsVkmqq/LDE4izWy10TW")
+            .is_err()
+    );
     // Name changed, hash no longer matches.
-    assert!(Verifier::from_vkey("PeterNeuman+c74f20a3+ARpc2QcUPDhMQegwxbzhKqiBfsVkmqq/LDE4izWy10TW").is_err());
+    assert!(
+        Verifier::from_vkey("PeterNeuman+c74f20a3+ARpc2QcUPDhMQegwxbzhKqiBfsVkmqq/LDE4izWy10TW")
+            .is_err()
+    );
     assert!(Verifier::from_vkey("nonsense").is_err());
     assert!(Signer::from_skey(GO_VKEY).is_err());
 }
@@ -46,7 +55,10 @@ fn tampered_text_fails() {
     let signed = Note::sign(GO_TEXT, &[&s], None).unwrap().to_string();
     let tampered = signed.replacen("cryptography", "cryptograph!", 1);
     let note = Note::parse(&tampered).unwrap();
-    assert!(matches!(note.open(&[s.verifier()]), Err(Error::InvalidSignature { .. })));
+    assert!(matches!(
+        note.open(&[s.verifier()]),
+        Err(Error::InvalidSignature { .. })
+    ));
 }
 
 #[test]
@@ -54,7 +66,10 @@ fn unknown_keys_are_kept_not_fatal() {
     let a = Signer::generate("a.example/log", Algorithm::Ed25519).unwrap();
     let b = Signer::generate("b.example/log", Algorithm::Ed25519).unwrap();
     let note = Note::sign("hello\n", &[&a, &b], None).unwrap();
-    let opened = Note::parse(&note.to_string()).unwrap().open(&[a.verifier()]).unwrap();
+    let opened = Note::parse(&note.to_string())
+        .unwrap()
+        .open(&[a.verifier()])
+        .unwrap();
     assert_eq!(opened.verified.len(), 1);
     assert_eq!(opened.unverified.len(), 1);
     assert_eq!(
@@ -68,7 +83,9 @@ fn duplicate_signature_rejected() {
     let a = Signer::generate("a.example/log", Algorithm::Ed25519).unwrap();
     let note = Note::sign("hello\n", &[&a, &a], None).unwrap();
     assert!(matches!(
-        Note::parse(&note.to_string()).unwrap().open(&[a.verifier()]),
+        Note::parse(&note.to_string())
+            .unwrap()
+            .open(&[a.verifier()]),
         Err(Error::DuplicateSignature { .. })
     ));
 }
@@ -136,7 +153,10 @@ fn cosigned_checkpoint_policy() {
     let mut note = Note::sign(&text, &[&s.log], None).unwrap();
     assert!(matches!(
         s.policy.verify(&note.to_string()),
-        Err(Error::NotEnoughCosignatures { required: 2, found: 0 })
+        Err(Error::NotEnoughCosignatures {
+            required: 2,
+            found: 0
+        })
     ));
     note.add_signature(&s.w[0], Some(1_800_000_000)).unwrap();
     assert!(s.policy.verify(&note.to_string()).is_err());
@@ -155,7 +175,10 @@ fn cosignature_timestamp_is_signed() {
     note.add_signature(&s.w[0], Some(1_800_000_000)).unwrap();
     // Change the timestamp inside the cosignature: must fail.
     note.signatures[1].sig[7] ^= 1;
-    assert!(matches!(s.policy.verify(&note.to_string()), Err(Error::InvalidSignature { .. })));
+    assert!(matches!(
+        s.policy.verify(&note.to_string()),
+        Err(Error::InvalidSignature { .. })
+    ));
 }
 
 #[test]
@@ -164,7 +187,10 @@ fn checkpoint_without_log_signature_rejected() {
     let text = Checkpoint::new(&s.policy.origin, 1, [1u8; 32]).to_text();
     let mut note = Note::sign(&text, &[], None).unwrap();
     note.add_signature(&s.w[0], Some(1)).unwrap();
-    assert_eq!(s.policy.verify(&note.to_string()), Err(Error::NoKnownSignature));
+    assert_eq!(
+        s.policy.verify(&note.to_string()),
+        Err(Error::NoKnownSignature)
+    );
 }
 
 #[test]
@@ -183,5 +209,8 @@ fn ed25519_key_cannot_pose_as_witness() {
     let text = Checkpoint::new(&s.policy.origin, 1, [1u8; 32]).to_text();
     let fake = Signer::generate(s.w[0].name(), Algorithm::Ed25519).unwrap();
     let note = Note::sign(&text, &[&s.log, &fake], None).unwrap();
-    assert!(matches!(s.policy.verify(&note.to_string()), Err(Error::NotEnoughCosignatures { .. })));
+    assert!(matches!(
+        s.policy.verify(&note.to_string()),
+        Err(Error::NotEnoughCosignatures { .. })
+    ));
 }

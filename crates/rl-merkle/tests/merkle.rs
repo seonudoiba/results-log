@@ -129,7 +129,11 @@ fn exhaustive_small() {
         assert_eq!(root, ref_mth(&hs[..size as usize]));
         for i in 0..size {
             let p = inclusion_proof(&t, i, size).unwrap();
-            assert_eq!(p, ref_path(i as usize, &hs[..size as usize]), "path {i}/{size}");
+            assert_eq!(
+                p,
+                ref_path(i as usize, &hs[..size as usize]),
+                "path {i}/{size}"
+            );
             assert_eq!(p.len(), inclusion_proof_len(i, size));
             verify_inclusion(&hs[i as usize], i, size, &p, &root).unwrap();
         }
@@ -151,7 +155,10 @@ fn rejects_out_of_range() {
     assert_eq!(inclusion_proof(&t, 5, 5), Err(Error::OutOfRange));
     assert_eq!(consistency_proof(&t, 6, 5), Err(Error::OutOfRange));
     let root = t.root();
-    assert_eq!(verify_inclusion(&hs[0], 5, 5, &[], &root), Err(Error::OutOfRange));
+    assert_eq!(
+        verify_inclusion(&hs[0], 5, 5, &[], &root),
+        Err(Error::OutOfRange)
+    );
 }
 
 #[test]

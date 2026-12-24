@@ -70,5 +70,8 @@ impl core::error::Error for Error {}
 
 /// Checks a key or signer name: non-empty, no whitespace, no `+`.
 pub(crate) fn valid_name(name: &str) -> bool {
-    !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || c == '+' || c.is_control())
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c == '+' || c.is_control())
 }

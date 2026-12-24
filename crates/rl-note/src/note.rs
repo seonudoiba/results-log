@@ -63,7 +63,9 @@ impl Note {
         if msg.len() > MAX_NOTE_SIZE {
             return Err(Error::BadNote("note too large"));
         }
-        let split = msg.rfind("\n\n").ok_or(Error::BadNote("missing blank line"))?;
+        let split = msg
+            .rfind("\n\n")
+            .ok_or(Error::BadNote("missing blank line"))?;
         let text = &msg[..split + 1];
         let sigs = &msg[split + 2..];
         check_text(text)?;
@@ -75,12 +77,18 @@ impl Note {
             if signatures.len() == MAX_SIGNATURES {
                 return Err(Error::BadNote("too many signatures"));
             }
-            let rest = line.strip_prefix(SIG_PREFIX).ok_or(Error::BadNote("bad signature line"))?;
-            let (name, b64) = rest.split_once(' ').ok_or(Error::BadNote("bad signature line"))?;
+            let rest = line
+                .strip_prefix(SIG_PREFIX)
+                .ok_or(Error::BadNote("bad signature line"))?;
+            let (name, b64) = rest
+                .split_once(' ')
+                .ok_or(Error::BadNote("bad signature line"))?;
             if !valid_name(name) {
                 return Err(Error::BadNote("bad signer name"));
             }
-            let raw = B64.decode(b64).map_err(|_| Error::BadNote("bad signature base64"))?;
+            let raw = B64
+                .decode(b64)
+                .map_err(|_| Error::BadNote("bad signature base64"))?;
             if raw.len() < 5 {
                 return Err(Error::BadNote("signature too short"));
             }
@@ -90,13 +98,19 @@ impl Note {
                 sig: raw[4..].to_vec(),
             });
         }
-        Ok(Self { text: text.into(), signatures })
+        Ok(Self {
+            text: text.into(),
+            signatures,
+        })
     }
 
     /// Signs `text` with each signer. Cosigners use `timestamp`.
     pub fn sign(text: &str, signers: &[&Signer], timestamp: Option<u64>) -> Result<Self, Error> {
         check_text(text)?;
-        let mut note = Self { text: text.into(), signatures: Vec::new() };
+        let mut note = Self {
+            text: text.into(),
+            signatures: Vec::new(),
+        };
         for s in signers {
             note.add_signature(s, timestamp)?;
         }
@@ -110,7 +124,11 @@ impl Note {
             crate::Algorithm::Cosignature => timestamp,
         };
         let sig = s.sign(self.text.as_bytes(), ts)?;
-        self.signatures.push(NoteSignature { name: s.name().into(), key_hash: s.key_hash(), sig });
+        self.signatures.push(NoteSignature {
+            name: s.name().into(),
+            key_hash: s.key_hash(),
+            sig,
+        });
         Ok(())
     }
 
@@ -122,23 +140,42 @@ impl Note {
         let mut verified: Vec<Verified> = Vec::new();
         let mut unverified = Vec::new();
         for s in &self.signatures {
-            let Some(v) = known.iter().find(|v| v.name() == s.name && v.key_hash() == s.key_hash)
+            let Some(v) = known
+                .iter()
+                .find(|v| v.name() == s.name && v.key_hash() == s.key_hash)
             else {
                 unverified.push(s.clone());
                 continue;
             };
-            if verified.iter().any(|x| x.name == s.name && x.key_hash == s.key_hash) {
-                return Err(Error::DuplicateSignature { name: s.name.clone(), key_hash: s.key_hash });
+            if verified
+                .iter()
+                .any(|x| x.name == s.name && x.key_hash == s.key_hash)
+            {
+                return Err(Error::DuplicateSignature {
+                    name: s.name.clone(),
+                    key_hash: s.key_hash,
+                });
             }
-            let timestamp = v.verify(self.text.as_bytes(), &s.sig).map_err(|_| {
-                Error::InvalidSignature { name: s.name.clone(), key_hash: s.key_hash }
-            })?;
-            verified.push(Verified { name: s.name.clone(), key_hash: s.key_hash, timestamp });
+            let timestamp =
+                v.verify(self.text.as_bytes(), &s.sig)
+                    .map_err(|_| Error::InvalidSignature {
+                        name: s.name.clone(),
+                        key_hash: s.key_hash,
+                    })?;
+            verified.push(Verified {
+                name: s.name.clone(),
+                key_hash: s.key_hash,
+                timestamp,
+            });
         }
         if verified.is_empty() {
             return Err(Error::NoKnownSignature);
         }
-        Ok(OpenedNote { text: self.text.clone(), verified, unverified })
+        Ok(OpenedNote {
+            text: self.text.clone(),
+            verified,
+            unverified,
+        })
     }
 }
 
