@@ -14,6 +14,7 @@ pub mod proofs;
 pub mod sequencer;
 pub mod validate;
 pub mod validators;
+pub mod witnesses;
 
 pub use sequencer::{
     AcceptAll, EntryValidator, Error, Published, Sequencer, SequencerConfig, Submitted,

@@ -1,0 +1,14 @@
+# Example witness configuration. Generate the key with
+#   rl-witness keygen witness.example.net/w1 ./witness.key
+# and give the printed verifier key to the operators of the logs you witness.
+
+signing_key = "file:./witness.key"
+db = "./witness.db"
+listen = "0.0.0.0:8080"
+
+# One block per log this witness cosigns. The key's name is the log's origin.
+[[log]]
+key = "results.example.org/log/1+<hash>+<base64>"
+
+[[log]]
+key = "registry.example.org/log/1+<hash>+<base64>"

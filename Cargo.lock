@@ -1564,7 +1564,9 @@ dependencies = [
  "getrandom 0.4.4",
  "proptest",
  "rl-merkle",
+ "serde",
  "sha2",
+ "toml",
 ]
 
 [[package]]
@@ -1592,6 +1594,7 @@ dependencies = [
  "rl-registry",
  "rl-storage",
  "rl-tiles",
+ "rl-witness",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1617,6 +1620,24 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "rl-merkle",
+]
+
+[[package]]
+name = "rl-witness"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "reqwest",
+ "rl-merkle",
+ "rl-note",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

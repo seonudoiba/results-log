@@ -11,21 +11,23 @@ licences, permits), checkable offline from a QR code.
 | Milestone | State |
 |---|---|
 | M0 `rl-merkle`, `rl-note`, `rl-tiles` | Done |
-| M1 Sequencer, storage backends, crash safety | Done (witness cosigning is M3) |
+| M1 Sequencer, storage backends, crash safety | Done |
 | M2 Issuer registry log, key rotation and revocation, schemas | Done (no admin CLI yet; entries are built with the library) |
-| M3–M6 | Not started |
+| M3 Witness binary and protocol; trust policy | Done |
+| M4–M6 | Not started |
 
 ## Crates
 
 | Crate | What it does |
 |---|---|
 | `rl-merkle` | RFC 6962/9162 hashing, tree roots, inclusion and consistency proofs (`no_std`) |
-| `rl-note` | C2SP signed notes, checkpoints, witness cosignatures, checkpoint trust policy (`no_std` without `std` feature) |
+| `rl-note` | C2SP signed notes, checkpoints, witness cosignatures, checkpoint policy; TOML trust policy files (`policy` feature) (`no_std` without `std`) |
 | `rl-tiles` | C2SP `tlog-tiles` paths and encoding, tiles to write per growth step, proofs from tiles (`no_std`) |
 | `rl-entry` | Strict deterministic CBOR, claims (NFC), commitments, `doc_ref`, signed entries (`no_std`) |
 | `rl-registry` | Registry entries (issuers, keys, schemas, suspensions), the rules for applying them, key status at a time (`no_std`) |
 | `rl-storage` | Filesystem (atomic writes), in-memory (fault injection) and S3/R2 (`object_store` feature) backends |
-| `rl-sequencer` | Pending pool (SQLite), batching, tile writing, signed checkpoints, startup consistency checks, HTTP API; document and registry validators; registry follower |
+| `rl-sequencer` | Pending pool (SQLite), batching, tile writing, signed checkpoints, startup consistency checks, HTTP API; document and registry validators; registry follower; witness client |
+| `rl-witness` | C2SP `tlog-witness` server: cosigns only checkpoints that extend what it already cosigned; keeps evidence of refused forks |
 
 ## Build and test
 
@@ -57,6 +59,21 @@ is within `max_skew_secs` (unless the type is historic); and any `supersedes` po
 entry of the same issuer that is not already superseded or withdrawn. The registry and supersession
 checks run again at integration, so a key revoked while an entry is pending, or two corrections of
 the same document in one batch, are caught.
+
+### Witnesses
+
+```sh
+cargo run -p rl-witness -- keygen witness.example.net/w1 witness.key   # prints the verifier key
+cp config/rl-witness.example.toml rl-witness.toml                      # add the logs to witness
+cargo run -p rl-witness -- serve rl-witness.toml
+```
+
+The sequencer sends each new checkpoint to its `[witnesses]` with a consistency proof from the
+size each one last cosigned, and publishes only once `required` of them have cosigned. If too few
+answer, the batch stays committed but unpublished, and submitters keep waiting, until enough are
+back. A witness refuses any checkpoint that does not extend the last one it cosigned, so a log that
+forks cannot get cosignatures for the fork. Verifiers check checkpoints against a trust policy
+(`config/trust-policy.example.toml`).
 
 ### Durability
 

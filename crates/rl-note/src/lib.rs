@@ -13,6 +13,8 @@ extern crate alloc;
 pub mod checkpoint;
 pub mod key;
 pub mod note;
+#[cfg(feature = "policy")]
+pub mod policy;
 
 pub use checkpoint::{Checkpoint, CheckpointPolicy, VerifiedCheckpoint};
 pub use key::{Algorithm, Signer, Verifier};

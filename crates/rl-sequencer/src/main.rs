@@ -13,6 +13,7 @@ use rl_sequencer::config::{Config, RegistrySection, Role};
 use rl_sequencer::db::Db;
 use rl_sequencer::follow::RegistryFollower;
 use rl_sequencer::validators::{DocumentValidator, RegistryValidator, system_clock};
+use rl_sequencer::witnesses::{HttpWitness, WitnessSpec, Witnesses};
 use rl_sequencer::{AcceptAll, EntryValidator, Sequencer, SequencerConfig};
 use rl_storage::{CachePolicy, FsStorage, Storage};
 use std::collections::HashMap;
@@ -137,7 +138,22 @@ async fn serve(config_path: &str) -> Result<(), String> {
             Box::new(DocumentValidator::new(state, cfg.log.max_skew_secs, clock))
         }
     };
-    let seq = Sequencer::open(seq_cfg, db, storage, signer, validator)
+    let mut witnesses = Witnesses::none();
+    if let Some(w) = &cfg.witnesses {
+        witnesses.required = w.required;
+        for c in &w.list {
+            let key =
+                Verifier::from_vkey(&c.key).map_err(|e| format!("witness key {:?}: {e}", c.key))?;
+            let transport = HttpWitness::new(&c.url, Duration::from_millis(w.timeout_ms))?;
+            witnesses.list.push(WitnessSpec {
+                key,
+                transport: Box::new(transport),
+            });
+        }
+    } else {
+        tracing::warn!("no [witnesses] configured: checkpoints are published without cosignatures");
+    }
+    let seq = Sequencer::open_with_witnesses(seq_cfg, db, storage, signer, validator, witnesses)
         .await
         .map_err(|e| e.to_string())?;
     if let Some(f) = follower_task {

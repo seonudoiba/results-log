@@ -35,6 +35,17 @@ origin = "registry.example.org/log/1"
 vkey = "registry.example.org/log/1+<hash>+<base64>"
 refresh_ms = 10000
 
+[witnesses]
+# A checkpoint is published only with this many valid cosignatures. Use at least 2 of 3 run by
+# organizations independent of the log operator.
+required = 2
+timeout_ms = 10000
+list = [
+  { url = "https://w1.example.net", key = "witness.example.net/w1+<hash>+<base64>" },
+  { url = "https://w2.example.com", key = "witness.example.com/w2+<hash>+<base64>" },
+  { url = "https://w3.example.edu", key = "witness.example.edu/w3+<hash>+<base64>" },
+]
+
 [api]
 listen = "127.0.0.1:8443"
 # Serve /checkpoint and /tile/* from this process (development only; use a CDN in production).

@@ -14,6 +14,7 @@ use crate::db::{BatchOutcome, CommitError, Db, State};
 use crate::edge::Edge;
 use crate::proofs::{read_entries, with_tiles};
 pub use crate::validate::{AcceptAll, BatchCheck, EntryValidator, MetaView};
+use crate::witnesses::{WitnessReply, WitnessSpec, Witnesses, verify_cosignature};
 use futures::StreamExt;
 use rl_merkle::{EMPTY_ROOT, Hash, leaf_hash, tree_hash};
 use rl_note::{Checkpoint, Note, Signer, Verifier};
@@ -66,6 +67,8 @@ pub enum Error {
     Db(rusqlite::Error),
     Storage(std::io::Error),
     Proof(String),
+    /// Not enough witnesses cosigned; the checkpoint was not published. Retried next batch.
+    Witness(String),
     /// Local and published state disagree, or a second root would be signed for a size.
     /// The sequencer must stop and a human must investigate.
     Fatal(String),
@@ -80,6 +83,7 @@ impl fmt::Display for Error {
             Error::Storage(e) => write!(f, "storage: {e}"),
             Error::Proof(e) => write!(f, "proof: {e}"),
             Error::Fatal(m) => write!(f, "FATAL: {m}"),
+            Error::Witness(m) => write!(f, "witnesses: {m}"),
             Error::Shutdown => f.write_str("sequencer shut down"),
         }
     }
@@ -113,6 +117,7 @@ struct Inner<S> {
     signer: Signer,
     verifier: Verifier,
     validator: Box<dyn EntryValidator>,
+    witnesses: Witnesses,
     db: Mutex<Db>,
     edge: tokio::sync::Mutex<Edge>,
     published: watch::Sender<Published>,
@@ -149,6 +154,19 @@ impl<S: Storage> Sequencer<S> {
         signer: Signer,
         validator: Box<dyn EntryValidator>,
     ) -> Result<Self, Error> {
+        Self::open_with_witnesses(cfg, db, storage, signer, validator, Witnesses::none()).await
+    }
+
+    /// Like [`Sequencer::open`], publishing only checkpoints cosigned by enough `witnesses`.
+    pub async fn open_with_witnesses(
+        cfg: SequencerConfig,
+        db: Db,
+        storage: S,
+        signer: Signer,
+        validator: Box<dyn EntryValidator>,
+        witnesses: Witnesses,
+    ) -> Result<Self, Error> {
+        witnesses.validate().map_err(Error::Fatal)?;
         if signer.name() != cfg.origin {
             return Err(Error::Fatal(format!(
                 "signing key is for {:?}, log origin is {:?}",
@@ -181,8 +199,9 @@ impl<S: Storage> Sequencer<S> {
             }
         }
         let verifier = signer.verifier();
-        let remote = match storage.get("checkpoint").await? {
-            Some(b) => Some(read_own_checkpoint(&b, &verifier, &cfg.origin)?),
+        let remote_raw = storage.get("checkpoint").await?;
+        let remote = match &remote_raw {
+            Some(b) => Some(read_own_checkpoint(b, &verifier, &cfg.origin)?),
             None => None,
         };
         match &remote {
@@ -221,7 +240,9 @@ impl<S: Storage> Sequencer<S> {
         let initial = Published {
             size: remote.as_ref().map_or(0, |c| c.size),
             root: remote.as_ref().map_or(EMPTY_ROOT, |c| c.root),
-            checkpoint: String::new(),
+            checkpoint: remote_raw
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default(),
         };
         let (published, _) = watch::channel(initial);
         let seq = Self {
@@ -231,14 +252,20 @@ impl<S: Storage> Sequencer<S> {
                 signer,
                 verifier,
                 validator,
+                witnesses,
                 db: Mutex::new(db),
                 edge: tokio::sync::Mutex::new(edge),
                 published,
                 wake: Notify::new(),
             }),
         };
-        // Publish (or republish) the checkpoint for the current state.
-        seq.publish(&state).await?;
+        // Publish (or republish) the checkpoint for the current state. If the witnesses are
+        // unreachable, start anyway: the batch loop retries.
+        match seq.publish(&state).await {
+            Ok(()) => {}
+            Err(Error::Witness(e)) => tracing::warn!(error = %e, "could not publish at startup"),
+            Err(e) => return Err(e),
+        }
         Ok(seq)
     }
 
@@ -426,9 +453,38 @@ impl<S: Storage> Sequencer<S> {
         }
         let text = Checkpoint::new(&inner.cfg.origin, state.size, state.root).to_text();
         // Ed25519 is deterministic: re-signing the same checkpoint gives the same note.
-        let note =
+        let mut note =
             Note::sign(&text, &[&inner.signer], None).map_err(|e| Error::Fatal(e.to_string()))?;
-        // M3: collect witness cosignatures here before publishing.
+        if !inner.witnesses.list.is_empty() {
+            let log_signed = note.to_string();
+            let results = futures::future::join_all(
+                inner
+                    .witnesses
+                    .list
+                    .iter()
+                    .map(|w| self.cosign(w, &text, &log_signed, state.size)),
+            )
+            .await;
+            let mut failures = Vec::new();
+            for (w, r) in inner.witnesses.list.iter().zip(results) {
+                match r {
+                    Ok(sig) => note.signatures.push(sig),
+                    Err(e) => {
+                        tracing::warn!(witness = %w.key.name(), error = %e, "no cosignature");
+                        failures.push(format!("{}: {e}", w.key.name()));
+                    }
+                }
+            }
+            let got = note.signatures.len() - 1;
+            if got < inner.witnesses.required {
+                return Err(Error::Witness(format!(
+                    "{got} of {} required cosignatures for size {} ({})",
+                    inner.witnesses.required,
+                    state.size,
+                    failures.join("; ")
+                )));
+            }
+        }
         let signed = note.to_string();
         inner
             .storage
@@ -449,6 +505,62 @@ impl<S: Storage> Sequencer<S> {
             checkpoint: signed,
         });
         Ok(())
+    }
+
+    /// Gets one witness's cosignature for the checkpoint of `size`.
+    async fn cosign(
+        &self,
+        w: &WitnessSpec,
+        text: &str,
+        log_signed: &str,
+        size: u64,
+    ) -> Result<rl_note::NoteSignature, String> {
+        let name = w.key.name();
+        let known = self
+            .inner
+            .db
+            .lock()
+            .unwrap()
+            .witness_size(name)
+            .map_err(|e| e.to_string())?;
+        let mut old = known.unwrap_or(0).min(size);
+        for attempt in 0..2 {
+            let proof = with_tiles(&self.inner.storage, size, |r| {
+                rl_merkle::consistency_proof(r, old, size)
+            })
+            .await?;
+            let body = rl_witness::protocol::AddCheckpoint {
+                old,
+                proof,
+                checkpoint: log_signed.to_string(),
+            }
+            .encode();
+            match w.transport.add_checkpoint(body).await? {
+                WitnessReply::Cosigned(lines) => {
+                    let sig = verify_cosignature(text, &lines, &w.key)?;
+                    self.inner
+                        .db
+                        .lock()
+                        .unwrap()
+                        .set_witness_size(name, size)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(sig);
+                }
+                WitnessReply::Conflict(theirs) if theirs > size => {
+                    let m = format!(
+                        "witness has cosigned size {theirs}, larger than ours ({size}): this log was \
+                         rolled back or forked, or the witness follows another log with our name"
+                    );
+                    tracing::error!(witness = %name, "{m}");
+                    return Err(m);
+                }
+                WitnessReply::Conflict(theirs) if attempt == 0 && theirs != old => old = theirs,
+                WitnessReply::Conflict(theirs) => {
+                    return Err(format!("witness keeps reporting size {theirs}"));
+                }
+            }
+        }
+        unreachable!("loop returns")
     }
 
     /// Runs the batching loop until a fatal error.

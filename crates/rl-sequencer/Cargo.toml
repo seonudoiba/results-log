@@ -11,6 +11,8 @@ base64 = "0.23.1"
 futures = "0.3.34"
 hex = "0.4.3"
 rl-entry = { path = "../rl-entry" }
+rl-witness = { path = "../rl-witness" }
+reqwest = "0.13.5"
 rl-registry = { path = "../rl-registry" }
 rl-merkle = { version = "0.1.0", path = "../rl-merkle" }
 rl-note = { version = "0.1.0", path = "../rl-note" }
@@ -29,6 +31,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 workspace = true
 
 [dev-dependencies]
+rl-note = { path = "../rl-note", features = ["policy"] }
 reqwest = { version = "0.13.5", features = ["json"] }
 tempfile = "3.27.0"
 

@@ -9,6 +9,8 @@ rust-version.workspace = true
 [features]
 default = ["std"]
 std = ["dep:getrandom"]
+# TOML trust policy files (technical documentation §11.3).
+policy = ["std", "dep:serde", "dep:toml"]
 
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
@@ -16,6 +18,8 @@ ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zero
 getrandom = { version = "0.4.4", optional = true }
 sha2 = { version = "0.11.3", default-features = false }
 rl-merkle = { path = "../rl-merkle" }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+toml = { version = "1.2.3", optional = true }
 
 [dev-dependencies]
 proptest = "1.12.0"

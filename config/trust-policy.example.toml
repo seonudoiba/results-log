@@ -1,0 +1,12 @@
+# Trust policy shipped with verifiers (TECHNICAL_DOCUMENTATION.md §11.3). A checkpoint is
+# accepted only if it is signed by the log key and cosigned by at least witnesses_required of
+# the listed witnesses.
+
+[log."results.example.org/log/1"]
+key = "results.example.org/log/1+<hash>+<base64>"
+witnesses_required = 2
+witnesses = [
+  "witness.example.net/w1+<hash>+<base64>",
+  "witness.example.com/w2+<hash>+<base64>",
+  "witness.example.edu/w3+<hash>+<base64>",
+]

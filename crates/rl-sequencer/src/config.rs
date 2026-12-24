@@ -12,6 +12,27 @@ pub struct Config {
     pub api: ApiSection,
     /// Issuer registry settings. Required for `role = "document"` and `role = "registry"`.
     pub registry: Option<RegistrySection>,
+    /// Witnesses that must cosign each checkpoint before it is published.
+    pub witnesses: Option<WitnessesSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessesSection {
+    /// Cosignatures needed to publish a checkpoint.
+    pub required: usize,
+    #[serde(default = "d_witness_timeout")]
+    pub timeout_ms: u64,
+    pub list: Vec<WitnessConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessConfig {
+    /// Base URL; requests go to `<url>/add-checkpoint`.
+    pub url: String,
+    /// The witness's cosignature verifier key (`name+hash+base64`).
+    pub key: String,
 }
 
 /// What kind of log this sequencer runs.
@@ -93,6 +114,9 @@ pub struct ApiSection {
     pub wait_timeout_ms: u64,
 }
 
+fn d_witness_timeout() -> u64 {
+    10_000
+}
 fn d_skew() -> u64 {
     crate::validators::DEFAULT_MAX_SKEW
 }

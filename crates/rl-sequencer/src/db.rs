@@ -117,6 +117,10 @@ impl Db {
                  idx  INTEGER PRIMARY KEY,
                  data BLOB NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS witness_state (
+                 witness TEXT PRIMARY KEY,
+                 size    INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS rejected (
                  leaf_hash BLOB PRIMARY KEY,
                  reason    TEXT NOT NULL
@@ -306,6 +310,27 @@ impl Db {
                 |r| hash_from(r.get(0)?),
             )
             .optional()
+    }
+
+    /// The size a witness last cosigned for us, if known.
+    pub fn witness_size(&self, witness: &str) -> rusqlite::Result<Option<u64>> {
+        self.conn
+            .query_row(
+                "SELECT size FROM witness_state WHERE witness = ?1",
+                params![witness],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|o| o.map(|n| n as u64))
+    }
+
+    pub fn set_witness_size(&self, witness: &str, size: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO witness_state (witness, size) VALUES (?1, ?2)
+             ON CONFLICT(witness) DO UPDATE SET size = ?2",
+            params![witness, size as i64],
+        )?;
+        Ok(())
     }
 
     pub fn set_checkpoint(&self, size: u64, checkpoint: &str) -> rusqlite::Result<()> {
