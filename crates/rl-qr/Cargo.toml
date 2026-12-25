@@ -1,0 +1,24 @@
+[package]
+name = "rl-qr"
+description = "Results Log QR payload: compact CBOR, Base45, QR rendering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+render = ["dep:qrcode"]
+
+[dependencies]
+qrcode = { version = "0.15.0", default-features = false, optional = true }
+rl-entry = { path = "../rl-entry" }
+rl-merkle = { path = "../rl-merkle" }
+rl-note = { path = "../rl-note" }
+
+[dev-dependencies]
+proptest = "1.12.0"
+rl-note = { path = "../rl-note", features = ["std"] }
+rqrr = { version = "0.11.0", default-features = false }
+
+[lints]
+workspace = true

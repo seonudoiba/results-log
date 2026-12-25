@@ -1,0 +1,27 @@
+[package]
+name = "rl-verify"
+description = "Results Log offline verifier: QR payload, trust policy, registry snapshot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+std = ["rl-note/policy", "dep:serde", "dep:serde_json", "dep:sha2"]
+demo = ["std"]
+
+[dependencies]
+rl-entry = { path = "../rl-entry" }
+rl-merkle = { path = "../rl-merkle" }
+rl-note = { path = "../rl-note" }
+rl-qr = { path = "../rl-qr" }
+rl-registry = { path = "../rl-registry" }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
+sha2 = { version = "0.11.3", optional = true }
+
+[dev-dependencies]
+rl-verify = { path = ".", features = ["demo"] }
+
+[lints]
+workspace = true

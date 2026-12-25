@@ -9,6 +9,12 @@
 //!   "witness.example.com/w2+c9d0e1f2+...",
 //!   "witness.example.edu/w3+a3b4c5d6+...",
 //! ]
+//!
+//! # Optional: the issuer registry log (one of the logs above) and the registration
+//! # authority keys (hex Ed25519) its entries must be signed with.
+//! [registry]
+//! log = "registry.example.org/log/1"
+//! authority_keys = ["<64 hex digits>"]
 //! ```
 
 use crate::{Algorithm, CheckpointPolicy, Verifier};
@@ -22,6 +28,34 @@ use std::vec::Vec;
 struct File {
     #[serde(default)]
     log: BTreeMap<String, LogEntry>,
+    registry: Option<RegistryEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryEntry {
+    log: String,
+    authority_keys: Vec<String>,
+}
+
+/// Which trusted log is the issuer registry, and its registration authorities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistryTrust {
+    pub origin: String,
+    pub authorities: Vec<[u8; 32]>,
+}
+
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = digit(b[2 * i])? << 4 | digit(b[2 * i + 1])?;
+    }
+    Some(out)
 }
 
 #[derive(Deserialize)]
@@ -37,6 +71,7 @@ struct LogEntry {
 #[derive(Clone, Debug)]
 pub struct TrustPolicy {
     logs: BTreeMap<String, CheckpointPolicy>,
+    registry: Option<RegistryTrust>,
 }
 
 impl TrustPolicy {
@@ -86,7 +121,38 @@ impl TrustPolicy {
                 },
             );
         }
-        Ok(Self { logs })
+        let registry = match file.registry {
+            None => None,
+            Some(r) => {
+                if !logs.contains_key(&r.log) {
+                    return Err(format!(
+                        "[registry] log {:?} is not a [log] in this file",
+                        r.log
+                    ));
+                }
+                if r.authority_keys.is_empty() {
+                    return Err("[registry] needs at least one authority key".into());
+                }
+                let authorities = r
+                    .authority_keys
+                    .iter()
+                    .map(|k| {
+                        hex32(k).ok_or_else(|| {
+                            format!("[registry] authority key {k:?} is not 64 hex digits")
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(RegistryTrust {
+                    origin: r.log,
+                    authorities,
+                })
+            }
+        };
+        Ok(Self { logs, registry })
+    }
+
+    pub fn registry(&self) -> Option<&RegistryTrust> {
+        self.registry.as_ref()
     }
 
     pub fn log(&self, origin: &str) -> Option<&CheckpointPolicy> {

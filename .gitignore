@@ -4,3 +4,6 @@ target/
 *.key
 /rl-witness.toml
 /witness.db*
+/web/verifier/pkg/
+/web/verifier/data/
+/demo/

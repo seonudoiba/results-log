@@ -1,0 +1,100 @@
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn rl(args: &[&str], dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rl"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn demo_documents_verify_from_text_and_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    assert!(rl(&["demo", "out"], d).status.success());
+    let data = d.join("out");
+    for (name, code) in [
+        ("genuine", 0),
+        ("altered", 1),
+        ("compromised-key", 2),
+        ("correction", 0),
+        ("online-only", 3),
+    ] {
+        // From the text file.
+        let o = rl(&["verify", "--data", "out", &format!("out/{name}.txt")], d);
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(
+            o.status.code(),
+            Some(code),
+            "{name}: {stdout}{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        // From the PNG the demo drew.
+        let o = rl(
+            &[
+                "verify",
+                "--data",
+                "out",
+                "--json",
+                &format!("out/{name}.png"),
+            ],
+            d,
+        );
+        assert_eq!(
+            o.status.code(),
+            Some(code),
+            "{name} png: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert!(j["headline"].is_string());
+        if name == "genuine" {
+            assert!(stdout.contains("VALID OFFLINE"));
+            assert!(stdout.contains("Second Class Upper"));
+            assert_eq!(j["details"]["claims"][0]["label"], "Holder name");
+        }
+        assert!(data.join(format!("{name}.html")).exists());
+    }
+}
+
+#[test]
+fn qr_and_registry_snapshot_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    assert!(rl(&["demo", "."], d).status.success());
+    let text = std::fs::read_to_string(d.join("genuine.txt")).unwrap();
+    assert!(rl(&["qr", &text, "g.svg"], d).status.success());
+    assert!(
+        std::fs::read_to_string(d.join("g.svg"))
+            .unwrap()
+            .starts_with("<svg")
+    );
+    assert!(rl(&["qr", "genuine.txt", "g.png"], d).status.success());
+    assert_eq!(rl(&["verify", "g.png"], d).status.code(), Some(0));
+    assert_eq!(rl(&["qr", "RL1:junk", "x.svg"], d).status.code(), Some(4));
+    // Bad setup is a usage error, not a verdict.
+    assert_eq!(
+        rl(&["verify", "--trust", "missing.toml", "genuine.txt"], d)
+            .status
+            .code(),
+        Some(4)
+    );
+    // registry-snapshot refuses a directory with no registry log.
+    assert_eq!(
+        rl(
+            &[
+                "registry-snapshot",
+                &format!("file://{}", d.display()),
+                "--trust",
+                "trust.toml",
+                "r.snap"
+            ],
+            d
+        )
+        .status
+        .code(),
+        Some(4)
+    );
+}

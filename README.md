@@ -14,7 +14,8 @@ licences, permits), checkable offline from a QR code.
 | M1 Sequencer, storage backends, crash safety | Done |
 | M2 Issuer registry log, key rotation and revocation, schemas | Done (no admin CLI yet; entries are built with the library) |
 | M3 Witness binary and protocol; trust policy | Done |
-| M4–M6 | Not started |
+| M4 QR format, `rl-verify`, web PWA, CLI, mobile binding | Done; the acceptance test (a printed document verified offline on a mid-range Android phone) needs a phone |
+| M5–M6 | Not started |
 
 ## Crates
 
@@ -28,6 +29,11 @@ licences, permits), checkable offline from a QR code.
 | `rl-storage` | Filesystem (atomic writes), in-memory (fault injection) and S3/R2 (`object_store` feature) backends |
 | `rl-sequencer` | Pending pool (SQLite), batching, tile writing, signed checkpoints, startup consistency checks, HTTP API; document and registry validators; registry follower; witness client |
 | `rl-witness` | C2SP `tlog-witness` server: cosigns only checkpoints that extend what it already cosigned; keeps evidence of refused forks |
+| `rl-qr` | QR payload (compact CBOR, Base45, `RL1:`), rebuilt checkpoint notes, QR drawing (`render` feature) (`no_std`) |
+| `rl-verify` | The offline verifier: trust policy, registry snapshots, verdicts and reports; `demo` feature builds a complete example (`no_std` without `std`) |
+| `rl-cli` | `rl`: verify (text, file or image), draw QR codes, download registry snapshots, write the demo |
+| `rl-wasm` | The verifier and a QR decoder for the browser (`web/verifier`) |
+| `rl-ffi` | The verifier for Android and iOS through uniffi |
 
 ## Build and test
 
@@ -74,6 +80,42 @@ answer, the batch stays committed but unpublished, and submitters keep waiting, 
 back. A witness refuses any checkpoint that does not extend the last one it cosigned, so a log that
 forks cannot get cosignatures for the fork. Verifiers check checkpoints against a trust policy
 (`config/trust-policy.example.toml`).
+
+## Verify documents
+
+Try everything without running a log:
+
+```sh
+cargo run -p rl-cli -- demo demo/          # trust policy, registry snapshot, schemas, 5 documents
+cargo run -p rl-cli -- verify --data demo demo/genuine.png     # VALID OFFLINE
+cargo run -p rl-cli -- verify --data demo demo/altered.txt     # NOT VALID
+```
+
+`rl verify` reads the code's text, a text file or a PNG/JPEG of the code; exit status 0 valid,
+1 not valid, 2 issuer key compromised, 3 needs an online check. A real verifier needs the trust
+policy (`config/trust-policy.example.toml`, with its `[registry]` section) and a registry
+snapshot: `rl registry-snapshot https://registry.example.org/log --trust trust.toml registry.snapshot`.
+
+### Web verifier
+
+```sh
+rustup target add wasm32-unknown-unknown   # once; also the wasm-bindgen CLI at the Cargo.lock version
+sh web/verifier/build.sh                   # builds pkg/; installs the demo data/ if there is none
+cd web/verifier && python -m http.server 8000
+```
+
+An installable, offline page (service worker) that scans with the camera. It uses the browser's
+`BarcodeDetector` where there is one (Chrome on Android) and otherwise the Rust decoder in a Web
+Worker (slower: seconds per code). The camera and offline mode need https or `localhost`, so to
+test on a phone, serve `web/verifier` from an https host (GitHub Pages works), then open
+`demo/index.html` on another screen or print it and scan.
+
+### Mobile
+
+`rl-ffi` exposes `Verifier(trustToml, registrySnapshot, schemasJson).verify(text, now)`,
+returning the same JSON report as the web page. Generate Kotlin bindings with
+`cargo run -p rl-ffi --features bindgen --bin uniffi-bindgen -- generate --library <librl_ffi.so> --language kotlin --out-dir out`
+after building the library for Android targets (for example with `cargo ndk`).
 
 ### Durability
 

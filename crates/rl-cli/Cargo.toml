@@ -1,0 +1,27 @@
+[package]
+name = "rl-cli"
+description = "rl: the Results Log command line (verify, render QR codes, registry snapshots, demo)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rl"
+path = "src/main.rs"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+reqwest = "0.13.5"
+rl-qr = { path = "../rl-qr", features = ["render"] }
+rl-tiles = { path = "../rl-tiles" }
+rl-verify = { path = "../rl-verify", features = ["demo"] }
+rqrr = { version = "0.11.0", default-features = false }
+serde_json = "1.0"
+tokio = { version = "1.55.0", features = ["rt", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

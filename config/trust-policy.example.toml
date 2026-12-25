@@ -10,3 +10,18 @@ witnesses = [
   "witness.example.com/w2+<hash>+<base64>",
   "witness.example.edu/w3+<hash>+<base64>",
 ]
+
+[log."registry.example.org/log/1"]
+key = "registry.example.org/log/1+<hash>+<base64>"
+witnesses_required = 2
+witnesses = [
+  "witness.example.net/w1+<hash>+<base64>",
+  "witness.example.com/w2+<hash>+<base64>",
+  "witness.example.edu/w3+<hash>+<base64>",
+]
+
+# The issuer registry: which log above it is, and the registration authorities' Ed25519 public
+# keys (hex), which sign every registry entry.
+[registry]
+log = "registry.example.org/log/1"
+authority_keys = ["<64 hex digits>"]

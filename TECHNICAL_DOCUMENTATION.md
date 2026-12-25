@@ -396,9 +396,10 @@ Verifiers carry a snapshot of the registry (it is small: about 1 KB per issuer) 
 
 ### 14.1 Content
 
-The QR code holds a CBOR array, then Base45 text, prefixed with `RL1:`:
+The QR code holds a deterministic CBOR map with keys 0–8 (a map rather than an array, at 9 bytes' cost, so it is
+decoded with the same strict map decoder as entries), then Base45 text, prefixed with `RL1:`:
 
-| # | Field | Size (bytes) |
+| Key | Field | Size (bytes) |
 |---|---|---|
 | 0 | version and flags (offline / online) | 1 |
 | 1 | log id (key hash of the log) | 4 |
@@ -408,7 +409,7 @@ The QR code holds a CBOR array, then Base45 text, prefixed with `RL1:`:
 | 5 | entry fields other than the commitment: issuer, key, doc_type, issued_at, doc_ref, supersedes, reason | ~40 |
 | 6 | issuer signature | 64 |
 | 7 | inclusion proof (⌈log₂ size⌉ hashes) | 32 × 24 = 768 for 16 M entries |
-| 8 | checkpoint: size, root, log signature, two cosignatures (with timestamps) | ~ 230 |
+| 8 | checkpoint: size, root, log signature, two cosignatures (with timestamps); the origin and signer names come from the trust policy, found by key hash | ~ 230 |
 
 The verifier recomputes the commitment from the salt and claims, rebuilds the entry, and hashes it, so neither the
 commitment nor the leaf hash needs to be in the QR code.

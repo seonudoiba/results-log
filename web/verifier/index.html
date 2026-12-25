@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14532d">
+  <meta name="description" content="Check a Results Log document offline by scanning its QR code.">
+  <title>Results Log verifier</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <img src="icon.svg" alt="" width="28" height="28">
+    <h1>Results Log verifier</h1>
+    <span id="net" class="pill" hidden>Offline</span>
+  </header>
+
+  <main>
+    <section id="loading" class="card">
+      <p>Loading the verifier…</p>
+    </section>
+
+    <section id="setup-error" class="card bad" hidden>
+      <h2>The verifier could not start</h2>
+      <p id="setup-error-text"></p>
+    </section>
+
+    <section id="home" hidden>
+      <p class="lead">Scan the QR code on a certificate, transcript or result slip to check that it is genuine. Works without internet.</p>
+      <button id="scan" class="primary">Scan a QR code</button>
+      <div class="row">
+        <label class="button secondary">Choose a photo
+          <input id="photo" type="file" accept="image/*" hidden>
+        </label>
+        <button id="paste-toggle" class="secondary">Enter code text</button>
+      </div>
+      <form id="paste-form" hidden>
+        <textarea id="paste" rows="4" placeholder="RL1:…" spellcheck="false" autocapitalize="off"></textarea>
+        <button class="primary" type="submit">Check</button>
+      </form>
+      <p id="scan-status" class="hint" role="status" hidden></p>
+      <p id="scan-error" class="error" role="alert" hidden></p>
+    </section>
+
+    <section id="camera" hidden>
+      <div class="viewfinder">
+        <video id="video" playsinline muted></video>
+        <div class="frame"></div>
+      </div>
+      <p class="hint">Hold the code inside the square, about 15–25 cm away, in good light.</p>
+      <button id="stop" class="secondary">Cancel</button>
+    </section>
+
+    <section id="result" hidden aria-live="polite">
+      <div id="verdict" class="verdict">
+        <h2 id="headline"></h2>
+        <p id="message"></p>
+      </div>
+      <div id="details" class="card" hidden>
+        <p id="unverified" class="error" hidden>What the code claims. This has NOT been verified; do not rely on it.</p>
+        <dl>
+          <dt>Issuer</dt><dd id="issuer"></dd>
+        </dl>
+        <h3 id="doc-title"></h3>
+        <dl id="claims"></dl>
+        <p class="small" id="where"></p>
+      </div>
+      <button id="again" class="primary">Scan another</button>
+    </section>
+  </main>
+
+  <footer>
+    <p id="registry-info" class="small"></p>
+    <p class="small">Checks run on this device; nothing you scan is sent anywhere.</p>
+  </footer>
+
+  <canvas id="canvas" hidden></canvas>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
