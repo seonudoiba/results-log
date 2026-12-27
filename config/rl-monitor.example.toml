@@ -1,0 +1,23 @@
+# rl-monitor configuration (TECHNICAL_DOCUMENTATION.md §16). Paths are relative to this file.
+
+# The trust policy: both logs with their witnesses, and the registration authorities.
+trust = "trust.toml"
+# The monitor's own state: how far it has checked, its supersession index, alarms.
+state = "monitor.db"
+timeout_ms = 10000
+
+[log]
+origin = "results.example.org/log/1"
+# Where the log's checkpoint and tiles are (https://... or a local directory).
+files = "https://results.example.org/log/1"
+# The public API whose supersession index is compared with the monitor's. Defaults to the
+# log's url in the trust policy; "" not to compare.
+# api = "https://results.example.org/log/1"
+
+[registry]
+files = "https://registry.example.org/log/1"
+
+[watch]
+# Issuer ids (16 hex digits) whose registry changes are reported as notices: run the monitor
+# with your own id to hear about any key added or revoked in your name.
+issuers = []

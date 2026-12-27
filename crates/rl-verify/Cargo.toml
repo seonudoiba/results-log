@@ -7,10 +7,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-std = ["rl-note/policy", "dep:serde", "dep:serde_json", "dep:sha2"]
+std = ["rl-note/policy", "dep:base64", "dep:serde", "dep:serde_json", "dep:sha2"]
 demo = ["std"]
 
 [dependencies]
+base64 = { version = "0.23.1", optional = true }
 rl-entry = { path = "../rl-entry" }
 rl-merkle = { path = "../rl-merkle" }
 rl-note = { path = "../rl-note" }

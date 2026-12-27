@@ -42,6 +42,7 @@ pub fn router<S: Storage>(seq: Sequencer<S>, cfg: ApiConfig) -> Router {
         .route("/v1/proof", get(proof::<S>))
         .route("/v1/entries", get(entries::<S>))
         .route("/v1/consistency", get(consistency::<S>))
+        .route("/v1/supersessions/{index}", get(supersessions::<S>))
         .route("/healthz", get(|| async { "ok" }));
     if serve_static {
         r = r
@@ -243,6 +244,77 @@ async fn proof<S: Storage>(
         .into_response())
 }
 
+/// The longest supersession chain returned (a document corrected this many times is absurd).
+const MAX_CHAIN: usize = 64;
+
+#[derive(Deserialize)]
+struct SupersessionParams {
+    /// The tree size of the verifier's checkpoint, for a consistency proof to the latest.
+    from: Option<u64>,
+}
+
+/// Public: what a verifier needs to check a document online (technical documentation §13,
+/// §15 step 10, §17.3). For the latest checkpoint: the entry's inclusion proof, a consistency
+/// proof from `from`, and the chain of entries superseding it, each with its inclusion proof.
+/// Verifiers check all of it (`rl_verify::verify_online`).
+async fn supersessions<S: Storage>(
+    State(st): State<Arc<AppState<S>>>,
+    Path(index): Path<u64>,
+    Query(q): Query<SupersessionParams>,
+) -> Result<Response, ApiError> {
+    let p = st.seq.latest();
+    if index >= p.size {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not in the log".into()));
+    }
+    let from = q.from.unwrap_or(0);
+    if from > p.size {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("from = {from} is beyond the published tree ({})", p.size),
+        ));
+    }
+    let consistency = if from == 0 || from == p.size {
+        Vec::new()
+    } else {
+        st.seq.consistency_proof(from, p.size).await?
+    };
+    let inclusion = st.seq.inclusion_proof(index, p.size).await?;
+    let mut chain = Vec::new();
+    let mut cur = index;
+    while chain.len() < MAX_CHAIN {
+        let found = st
+            .seq
+            .find(&crate::validators::supersession_key(cur))
+            .await?;
+        let Some((i, e)) = found.into_iter().find(|(i, _)| *i < p.size) else {
+            break;
+        };
+        let proof = st.seq.inclusion_proof(i, p.size).await?;
+        chain.push(serde_json::json!({
+            "index": i,
+            "entry": B64.encode(&e),
+            "inclusion_proof": b64_hashes(&proof),
+        }));
+        cur = i;
+    }
+    let body = serde_json::json!({
+        "index": index,
+        "tree_size": p.size,
+        "checkpoint": p.checkpoint,
+        "inclusion_proof": b64_hashes(&inclusion),
+        "consistency_proof": b64_hashes(&consistency),
+        "supersessions": chain,
+    });
+    Ok((
+        [
+            (header::CACHE_CONTROL, "public, max-age=10"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
+        Json(body),
+    )
+        .into_response())
+}
+
 #[derive(Deserialize)]
 struct ConsistencyParams {
     from: u64,
@@ -283,6 +355,7 @@ async fn serve_file<S: Storage>(st: &AppState<S>, path: &str) -> Result<Response
         [
             (header::CACHE_CONTROL, cache.header()),
             (header::CONTENT_TYPE, ctype),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         ],
         data,
     )

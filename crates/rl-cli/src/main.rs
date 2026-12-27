@@ -9,11 +9,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
 usage:
-  rl verify [--data DIR] [--trust FILE] [--registry FILE] [--schemas FILE] [--json] INPUT
-      Check a document offline. INPUT is the scanned text (RL1:...), a text file, a PNG or
-      JPEG image of the QR code, a PDF with the code embedded, or - for standard input. DIR (default .) holds trust.toml,
-      registry.snapshot and schemas.json. Exit status: 0 valid, 1 not valid, 2 key
-      compromised, 3 needs an online check, 4 usage or setup error.
+  rl verify [--data DIR] [--trust FILE] [--registry FILE] [--schemas FILE] [--json]
+            [--online | --online-url URL] INPUT
+      Check a document offline, or with --online also against the log's latest state
+      (later corrections and withdrawals), at the log's url in the trust policy or URL.
+      INPUT is the scanned text (RL1:...), a text file, a PNG or JPEG image of the QR code,
+      a PDF with the code embedded, or - for standard input. DIR (default .) holds
+      trust.toml, registry.snapshot and schemas.json. Exit status: 0 valid, 1 not valid,
+      2 key compromised, 3 needs an online check, 4 usage or setup error, 5 superseded by
+      a correction, 6 withdrawn.
   rl qr INPUT OUT.svg|OUT.png [--size-mm N]
       Draw the QR code for a payload (as text, a text file or -).
   rl registry-snapshot URL --trust FILE OUT
@@ -139,8 +143,17 @@ impl Args {
     }
 }
 
-fn verify(args: &[String]) -> Result<ExitCode, String> {
-    let a = parse_args(args, &["--data", "--trust", "--registry", "--schemas"])?;
+async fn verify(args: &[String]) -> Result<ExitCode, String> {
+    let a = parse_args(
+        args,
+        &[
+            "--data",
+            "--trust",
+            "--registry",
+            "--schemas",
+            "--online-url",
+        ],
+    )?;
     let [input] = a.positional.as_slice() else {
         return Err("verify takes one INPUT".into());
     };
@@ -149,7 +162,7 @@ fn verify(args: &[String]) -> Result<ExitCode, String> {
     let trust_path = path("--trust", "trust.toml");
     let trust_text =
         String::from_utf8(read(&trust_path)?).map_err(|_| "trust policy is not UTF-8")?;
-    let trust =
+    let mut trust =
         Trust::from_toml(&trust_text).map_err(|e| format!("{}: {e}", trust_path.display()))?;
     let reg_path = path("--registry", "registry.snapshot");
     let registry = RegistrySnapshot::load(&trust, &read(&reg_path)?)
@@ -163,7 +176,33 @@ fn verify(args: &[String]) -> Result<ExitCode, String> {
         Err(e) => return Err(format!("reading {}: {e}", schemas_path.display())),
     };
     let (text, pdf) = self::input(input)?;
-    let mut report = rl_verify::verify(&text, &trust, &registry, now());
+    let online = a.flags.iter().any(|f| f == "--online") || a.opt("--online-url").is_some();
+    if let Some(u) = a.opt("--online-url") {
+        let u = u.trim_end_matches('/').to_string();
+        trust.urls = trust
+            .logs
+            .iter()
+            .map(|l| (l.origin.clone(), u.clone()))
+            .collect();
+    }
+    let mut report = if online {
+        let answer = match rl_verify::online_url(&text, &trust) {
+            None if rl_qr::Payload::from_text(&text).is_err() => Err("unreadable code".to_string()),
+            None => Err("the trust policy gives no url for this log; use --online-url".to_string()),
+            Some(url) => fetch_online(&url, trust_path.parent().unwrap_or(Path::new(".")))
+                .await
+                .and_then(|j| rl_verify::OnlineStatus::from_json(&j)),
+        };
+        rl_verify::verify_online(
+            &text,
+            &trust,
+            &registry,
+            now(),
+            answer.as_ref().map_err(String::as_str),
+        )
+    } else {
+        rl_verify::verify(&text, &trust, &registry, now())
+    };
     if let Some(f) = &pdf {
         report.check_pdf(f, schemas.as_ref());
     }
@@ -193,16 +232,67 @@ fn verify(args: &[String]) -> Result<ExitCode, String> {
                 )
             );
         }
+        if let Some(o) = &report.online
+            && !o.supersessions.is_empty()
+        {
+            println!("\nLater entries for this document:");
+            for s in &o.supersessions {
+                let what = if s.kind == rl_entry::Kind::Revocation {
+                    "withdrawal"
+                } else {
+                    "correction"
+                };
+                let check = match s.check {
+                    rl_verify::SupersessionCheck::Verified => "verified".to_string(),
+                    rl_verify::SupersessionCheck::KeyCompromised { .. } => {
+                        "signed with a compromised key".to_string()
+                    }
+                    rl_verify::SupersessionCheck::Unverified(p) => format!("not verified: {p}"),
+                };
+                println!(
+                    "  {:<14} {what} issued {} ({check})",
+                    format!("entry {}", s.index),
+                    &rl_verify::fmt_time(s.issued_at)[..10]
+                );
+            }
+        }
         if let Some(t) = report.registry_as_of {
             println!("\nRegistry copy as of {}.", rl_verify::fmt_time(t));
         }
     }
     Ok(ExitCode::from(match report.status {
-        Status::ValidOffline => 0,
+        Status::Valid | Status::ValidOffline => 0,
         Status::Invalid => 1,
         Status::KeyCompromised { .. } => 2,
         Status::NeedsOnline => 3,
+        Status::Superseded { .. } => 5,
+        Status::Withdrawn { .. } => 6,
     }))
+}
+
+/// Fetches the log's online answer. A URL that is not http(s) is a file path relative to the
+/// trust policy's directory (as in the demo), with any query string ignored.
+async fn fetch_online(url: &str, base: &Path) -> Result<String, String> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let r = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("{url}: {e}"))?;
+        let status = r.status();
+        let body = r.text().await.map_err(|e| format!("{url}: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("{url}: HTTP {status}"));
+        }
+        return Ok(body);
+    }
+    let path = url.split('?').next().unwrap_or(url);
+    let p = base.join(path.strip_prefix("file://").unwrap_or(path));
+    std::fs::read_to_string(&p).map_err(|e| format!("reading {}: {e}", p.display()))
 }
 
 fn png(text: &str, scale: usize) -> Result<Vec<u8>, String> {
@@ -386,6 +476,12 @@ fn demo(args: &[String]) -> Result<ExitCode, String> {
         &dir.join("schemas.json"),
         serde_json::to_string_pretty(&d.schemas).expect("json"),
     )?;
+    // The log's online answers, where the demo trust policy's `url = "online"` points.
+    let online = dir.join("online").join("v1").join("supersessions");
+    std::fs::create_dir_all(&online).map_err(|e| format!("creating {}: {e}", online.display()))?;
+    for (i, j) in &d.online {
+        write(&online.join(i.to_string()), j)?;
+    }
     let mut index = String::from(
         "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>Results Log demo documents</title>\
          <style>body{font-family:system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;line-height:1.5}</style>\
@@ -425,9 +521,10 @@ Demo case: {desc}</p></div>",
         );
         write(&dir.join(format!("{}.html", doc.name)), page)?;
         index += &format!(
-            "<li><a href=\"{n}.html\">{n}</a>: {} <em>(expected: {})</em></li>",
+            "<li><a href=\"{n}.html\">{n}</a>: {} <em>(expected: {}; online: {})</em></li>",
             html_escape(doc.description),
             doc.expect,
+            doc.expect_online,
             n = doc.name
         );
     }
@@ -445,7 +542,7 @@ Demo case: {desc}</p></div>",
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
-        Some("verify") => verify(&args[1..]),
+        Some("verify") => verify(&args[1..]).await,
         Some("qr") => qr(&args[1..]),
         Some("registry-snapshot") => registry_snapshot(&args[1..]).await,
         Some("demo") => demo(&args[1..]),

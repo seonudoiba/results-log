@@ -4,7 +4,7 @@
 //!
 //! Every key here is derived from a public, fixed seed: never use them for anything real.
 
-use crate::RegistrySnapshot;
+use crate::{OnlineStatus, ProvenEntry, RegistrySnapshot};
 use rl_entry::{Claim, Claims, Entry, EntryBody, Kind, Reason, commitment, key_id, public_key};
 use rl_merkle::{Hash, MemoryTree, inclusion_proof};
 use rl_note::{Algorithm, Checkpoint, CheckpointPolicy, Note, Signer};
@@ -49,6 +49,8 @@ pub struct DemoDocument {
     /// What `rl_verify::verify` should say: `valid_offline`, `key_compromised`, `invalid` or
     /// `needs_online` (as in the JSON report).
     pub expect: &'static str,
+    /// What `rl_verify::verify_online` should say with the log's answer from [`Demo::online`].
+    pub expect_online: &'static str,
     /// The text to put in the QR code.
     pub text: String,
     /// What is printed on the paper, label and value.
@@ -61,6 +63,18 @@ pub struct Demo {
     /// Schema file texts.
     pub schemas: Vec<String>,
     pub documents: Vec<DemoDocument>,
+    /// The log's online answer (JSON) for each document index, as `(index, json)`. The demo
+    /// trust policy gives the document log the relative URL `online`, so these are served
+    /// from `online/v1/supersessions/<index>`.
+    pub online: Vec<(u64, String)>,
+}
+
+impl Demo {
+    /// The log's online answer for an index, parsed.
+    pub fn online_status(&self, index: u64) -> Option<OnlineStatus> {
+        let j = &self.online.iter().find(|o| o.0 == index)?.1;
+        OnlineStatus::from_json(j).ok()
+    }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -265,14 +279,51 @@ pub fn build() -> Demo {
         TD + 50,
         Some((412, Reason::Regrade)),
     );
-    let placed = [(412u64, &genuine), (413, &stolen_key), (900, &corrected)];
+    let withdrawn = doc(
+        &K1,
+        4,
+        claims(
+            "Tunde Adewale Martins",
+            "Second Class Lower",
+            "LCU/2026/BSC/00342",
+        ),
+        TD + 20,
+        None,
+    );
+    // The withdrawal of `withdrawn` (found to be obtained by fraud): no new document.
+    let withdrawal = EntryBody {
+        kind: Kind::Revocation,
+        issuer: ISSUER,
+        key: key_id(&public_key(&K1)),
+        doc_type: 3,
+        issued_at: TD + 60,
+        commitment: [0; 32],
+        doc_ref: rl_entry::doc_ref(b"demo ref key", "LCU/2026/BSC/00342"),
+        supersedes: Some(500),
+        reason: Some(Reason::Fraud),
+    }
+    .sign(&K1)
+    .unwrap();
+    let placed = [
+        (412u64, &genuine),
+        (413, &stolen_key),
+        (500, &withdrawn),
+        (900, &corrected),
+    ];
     let mut tree = MemoryTree::new();
     for i in 0..1000u64 {
         match placed.iter().find(|p| p.0 == i) {
             Some((_, d)) => tree.push(&d.entry.to_bytes()),
+            None if i == 950 => tree.push(&withdrawal.to_bytes()),
             None => tree.push(format!("another document {i}").as_bytes()),
         };
     }
+    let entry_at = |i: u64| -> Vec<u8> {
+        if i == 950 {
+            return withdrawal.to_bytes();
+        }
+        placed.iter().find(|p| p.0 == i).unwrap().1.entry.to_bytes()
+    };
     let cp = checkpoint(&doc_signer, &tree, TD + 100);
     let doc_policy = policy(&doc_signer);
     let payload = |index: u64, d: &Doc| -> Payload {
@@ -289,6 +340,31 @@ pub fn build() -> Demo {
         .unwrap()
     };
 
+    // The log's answers: 412 was corrected by 900, 500 withdrawn by 950.
+    let proven = |i: u64| ProvenEntry {
+        index: i,
+        entry: entry_at(i),
+        inclusion_proof: inclusion_proof(&tree, i, tree.size()).unwrap(),
+    };
+    let answers: Vec<(u64, String)> = [
+        (412u64, Some(900u64)),
+        (413, None),
+        (500, Some(950)),
+        (900, None),
+    ]
+    .into_iter()
+    .map(|(i, by)| {
+        let st = OnlineStatus {
+            index: i,
+            checkpoint: cp.clone(),
+            inclusion_proof: inclusion_proof(&tree, i, tree.size()).unwrap(),
+            consistency_proof: Vec::new(),
+            supersessions: by.into_iter().map(proven).collect(),
+        };
+        (i, st.to_json(tree.size()))
+    })
+    .collect();
+
     let genuine_p = payload(412, &genuine);
     let mut altered = genuine_p.clone();
     altered.claims.set(5, Claim::Text("First Class".into()));
@@ -300,8 +376,9 @@ pub fn build() -> Demo {
     let documents = vec![
         DemoDocument {
             name: "genuine",
-            description: "A genuine degree result.",
+            description: "A genuine degree result, later corrected (regrade): online it shows as superseded.",
             expect: "valid_offline",
+            expect_online: "superseded",
             text: genuine_p.to_text(),
             printed: printed(&genuine.claims),
         },
@@ -309,6 +386,7 @@ pub fn build() -> Demo {
             name: "altered",
             description: "The genuine result with the class of degree changed from Second Class Upper to First Class, on the paper and in the code.",
             expect: "invalid",
+            expect_online: "invalid",
             text: altered.to_text(),
             printed: altered_printed,
         },
@@ -316,6 +394,7 @@ pub fn build() -> Demo {
             name: "compromised-key",
             description: "Logged, but signed with a key the university later reported stolen.",
             expect: "key_compromised",
+            expect_online: "key_compromised",
             text: payload(413, &stolen_key).to_text(),
             printed: printed(&stolen_key.claims),
         },
@@ -323,15 +402,25 @@ pub fn build() -> Demo {
             name: "correction",
             description: "A corrected result (regrade) that replaces the genuine one.",
             expect: "valid_offline",
+            expect_online: "valid",
             text: payload(900, &corrected).to_text(),
             printed: printed(&corrected.claims),
         },
         DemoDocument {
             name: "online-only",
-            description: "The genuine result with a small code that has no offline proof.",
+            description: "The genuine result with a small code that has no offline proof (online: superseded, like the genuine one).",
             expect: "needs_online",
+            expect_online: "superseded",
             text: online.to_text(),
             printed: printed(&genuine.claims),
+        },
+        DemoDocument {
+            name: "withdrawn",
+            description: "A genuine result the university later withdrew (obtained by fraud): valid offline, withdrawn online.",
+            expect: "valid_offline",
+            expect_online: "withdrawn",
+            text: payload(500, &withdrawn).to_text(),
+            printed: printed(&withdrawn.claims),
         },
     ];
 
@@ -343,7 +432,7 @@ pub fn build() -> Demo {
     let ws = ws.join("\n");
     let trust_toml = format!(
         "# Demo trust policy: these keys come from public seeds. Never trust them for real documents.\n\n\
-         [log.\"{DOC_ORIGIN}\"]\nkey = {:?}\nwitnesses_required = 2\nwitnesses = [\n{ws}\n]\n\n\
+         [log.\"{DOC_ORIGIN}\"]\nkey = {:?}\n# The demo's online answers are files next to this policy.\nurl = \"online\"\nwitnesses_required = 2\nwitnesses = [\n{ws}\n]\n\n\
          [log.\"{REGISTRY_ORIGIN}\"]\nkey = {:?}\nwitnesses_required = 2\nwitnesses = [\n{ws}\n]\n\n\
          [registry]\nlog = \"{REGISTRY_ORIGIN}\"\nauthority_keys = [\"{}\"]\n",
         vkeys(&doc_signer),
@@ -355,5 +444,6 @@ pub fn build() -> Demo {
         registry_snapshot,
         schemas: vec![SCHEMA.into()],
         documents,
+        online: answers,
     }
 }

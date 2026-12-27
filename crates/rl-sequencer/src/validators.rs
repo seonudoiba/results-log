@@ -104,10 +104,27 @@ pub fn issuer_principal(id: &IssuerId) -> String {
     hex::encode(id)
 }
 
+/// The lookup key of the entries that supersede `index` (at most one, since only the newest
+/// version of a document can be superseded).
+pub fn supersession_key(index: u64) -> Vec<u8> {
+    [&b"sup"[..], &index.to_be_bytes()].concat()
+}
+
+/// The lookup key of an issuer's entries with this document reference.
+pub fn doc_ref_key(issuer: &IssuerId, doc_ref: &[u8; 16]) -> Vec<u8> {
+    [&issuer[..], &doc_ref[..]].concat()
+}
+
 impl EntryValidator for DocumentValidator {
-    fn lookup_key(&self, entry: &[u8]) -> Option<Vec<u8>> {
-        let e = Entry::parse(entry).ok()?;
-        Some([&e.body.issuer[..], &e.body.doc_ref[..]].concat())
+    fn lookup_keys(&self, entry: &[u8]) -> Vec<Vec<u8>> {
+        let Ok(e) = Entry::parse(entry) else {
+            return Vec::new();
+        };
+        let mut keys = vec![doc_ref_key(&e.body.issuer, &e.body.doc_ref)];
+        if let Some(s) = e.body.supersedes {
+            keys.push(supersession_key(s));
+        }
+        keys
     }
 
     fn precheck(&self, entry: &[u8], principal: &str) -> Result<(), String> {

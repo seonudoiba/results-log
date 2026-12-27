@@ -1,7 +1,7 @@
 //! Reports for people: the message shown by the apps, and JSON for the web and mobile wrappers.
 
 use crate::schema::{Schemas, label};
-use crate::{Details, PdfCheck, Problem, Report, Status};
+use crate::{Details, PdfCheck, Problem, Report, Status, SupersessionCheck};
 use rl_entry::{Claim, Kind, Reason};
 use serde_json::{Value, json};
 
@@ -96,9 +96,12 @@ impl Details {
 impl Report {
     pub fn headline(&self) -> &'static str {
         match self.status {
+            Status::Valid => "VALID",
             Status::ValidOffline => "VALID OFFLINE",
             Status::KeyCompromised { .. } => "WARNING: ISSUER KEY COMPROMISED",
             Status::NeedsOnline => "CHECK ONLINE",
+            Status::Superseded { .. } => "SUPERSEDED: A CORRECTED VERSION EXISTS",
+            Status::Withdrawn { .. } => "WITHDRAWN BY THE ISSUER",
             Status::Invalid => "NOT VALID",
         }
     }
@@ -109,7 +112,48 @@ impl Report {
             .details
             .as_ref()
             .map_or_else(|| "the issuer".to_string(), Details::issuer_name);
+        let newest = self.online.as_ref().and_then(|o| o.newest());
+        let when = |t: u64| fmt_time(t)[..10].to_string();
         let mut m = match (&self.status, &self.problem) {
+            (Status::Valid, _) => {
+                let mut s = format!("Issued by {issuer} and recorded in the public log");
+                if let Some(t) = self.logged_by {
+                    s += &format!(" by {}", fmt_time(t));
+                }
+                s += ". Compare the details below with the paper: they must match exactly.";
+                if let Some(t) = self.checked_as_of() {
+                    s += &format!(
+                        " Checked online against the log as of {}: it has not been corrected or withdrawn.",
+                        fmt_time(t)
+                    );
+                }
+                s
+            }
+            (Status::Superseded { by }, _) => {
+                let mut s = format!(
+                    "This document is genuine, but {issuer} has since replaced it with a corrected version (log entry {by}"
+                );
+                if let Some(n) = newest {
+                    if let Some(r) = n.reason {
+                        s += &format!(", {}", reason_text(r));
+                    }
+                    s += &format!(", issued {}", when(n.issued_at));
+                }
+                s += "). Do not rely on the details below: ask the holder for the corrected document.";
+                s
+            }
+            (Status::Withdrawn { by, reason }, _) => {
+                let mut s = format!("{issuer} has withdrawn this document");
+                if let Some(n) = newest {
+                    s += &format!(" (on {}", when(n.issued_at));
+                    if let Some(r) = reason {
+                        s += &format!(", reason: {}", reason_text(*r));
+                    }
+                    s += &format!(", log entry {by})");
+                }
+                s += ". Do not accept it, even though its code is genuine.";
+                s
+            }
             (Status::ValidOffline, _) => {
                 let mut s = format!("Issued by {issuer} and recorded in the public log");
                 if let Some(t) = self.logged_by {
@@ -134,6 +178,32 @@ impl Report {
             (Status::Invalid, Some(p)) => format!("Do not accept this document: {p}."),
             (Status::Invalid, None) => "Do not accept this document.".to_string(),
         };
+        if let Some(o) = &self.online {
+            if let Some(e) = &o.error {
+                m += &format!(
+                    " The online check could not be completed ({e}), so this is the offline result."
+                );
+            } else if let Some(x) = o.doubtful() {
+                let what = if x.kind == Kind::Revocation {
+                    "withdrawal"
+                } else {
+                    "correction"
+                };
+                let why = match x.check {
+                    SupersessionCheck::KeyCompromised { .. } => {
+                        "it was signed with a key the issuer reported compromised".to_string()
+                    }
+                    SupersessionCheck::Unverified(p) => {
+                        format!("{p} in this verifier's registry copy")
+                    }
+                    SupersessionCheck::Verified => String::new(),
+                };
+                m += &format!(
+                    " The log also lists a later {what} of this document (log entry {}) that could not be verified: {why}. Contact the issuer.",
+                    x.index
+                );
+            }
+        }
         if let Some(d) = &self.details
             && self.status != Status::Invalid
         {
@@ -167,11 +237,34 @@ impl Report {
     /// The report as JSON, for the web and mobile apps.
     pub fn to_json(&self, schemas: Option<&Schemas>) -> Value {
         let status = match self.status {
+            Status::Valid => "valid",
             Status::ValidOffline => "valid_offline",
             Status::KeyCompromised { .. } => "key_compromised",
             Status::NeedsOnline => "needs_online",
+            Status::Superseded { .. } => "superseded",
+            Status::Withdrawn { .. } => "withdrawn",
             Status::Invalid => "invalid",
         };
+        let online = self.online.as_ref().map(|o| {
+            json!({
+                "tree_size": o.tree_size,
+                "as_of": o.as_of,
+                "as_of_text": o.as_of.map(fmt_time),
+                "error": o.error,
+                "supersessions": o.supersessions.iter().map(|s| json!({
+                    "index": s.index,
+                    "kind": if s.kind == Kind::Revocation { "withdrawal" } else { "correction" },
+                    "reason": s.reason.map(reason_text),
+                    "issued_at": s.issued_at,
+                    "issued_at_text": &fmt_time(s.issued_at)[..10],
+                    "check": match s.check {
+                        SupersessionCheck::Verified => "verified",
+                        SupersessionCheck::KeyCompromised { .. } => "key_compromised",
+                        SupersessionCheck::Unverified(_) => "unverified",
+                    },
+                })).collect::<Vec<_>>(),
+            })
+        });
         let problem_code = self.problem.as_ref().map(|p| match p {
             Problem::Unreadable(_) => "unreadable",
             Problem::UnknownLog => "unknown_log",
@@ -223,8 +316,15 @@ impl Report {
             "revoked_at": match self.status { Status::KeyCompromised { revoked_at } => Some(revoked_at), _ => None },
             "details": details,
             "checkpoint_size": self.checkpoint_size,
-            "checked_as_of": self.logged_by,
-            "checked_as_of_text": time(self.logged_by),
+            "superseded_by": match self.status {
+                Status::Superseded { by } | Status::Withdrawn { by, .. } => Some(by),
+                _ => None,
+            },
+            "checked_as_of": self.checked_as_of(),
+            "checked_as_of_text": time(self.checked_as_of()),
+            "logged_by": self.logged_by,
+            "logged_by_text": time(self.logged_by),
+            "online": online,
             "registry_as_of": self.registry_as_of,
             "registry_as_of_text": time(self.registry_as_of),
             "pdf": self.pdf.map(|p| match p { PdfCheck::Matches => "matches", PdfCheck::NotLogged => "not_logged" }),

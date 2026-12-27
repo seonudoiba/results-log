@@ -4,6 +4,8 @@
 
 [log."results.example.org/log/1"]
 key = "results.example.org/log/1+<hash>+<base64>"
+# Optional: the log's public API, for online checks (later corrections and withdrawals).
+url = "https://results.example.org/log/1"
 witnesses_required = 2
 witnesses = [
   "witness.example.net/w1+<hash>+<base64>",

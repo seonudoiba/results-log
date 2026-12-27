@@ -10,7 +10,10 @@
 //! witnesses; the document's entry is in that tree; the issuer signed it with a key the registry
 //! lists for it, active when the entry was logged. What it cannot know: corrections or
 //! withdrawals logged after the checkpoint in the code, and registry changes after the snapshot.
-//! The report says so ([`Report::checked_as_of`]); online checking (M6) closes that gap.
+//! The report says so ([`Report::checked_as_of`]). [`verify_online`] closes that gap with the
+//! log's answer for the document's index (technical documentation §13, §15 step 10): the
+//! latest checkpoint, proofs, and the entries that supersede it, each checked here, so the
+//! online service can hide a correction (monitors catch that) but cannot invent one.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -19,12 +22,16 @@ extern crate alloc;
 
 #[cfg(feature = "demo")]
 pub mod demo;
+mod online;
 #[cfg(feature = "std")]
 mod report;
 #[cfg(feature = "std")]
 pub mod schema;
 mod snapshot;
 
+pub use online::{
+    Online, OnlineStatus, ProvenEntry, Supersession, SupersessionCheck, online_url, verify_online,
+};
 #[cfg(feature = "std")]
 pub use report::fmt_time;
 pub use snapshot::RegistrySnapshot;
@@ -33,7 +40,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 use rl_entry::{Claims, IssuerId, Kind, Reason};
-use rl_note::CheckpointPolicy;
+use rl_note::{CheckpointPolicy, VerifiedCheckpoint};
 use rl_qr::{Payload, QrError};
 use rl_registry::{DocumentProblem, DocumentStatus};
 
@@ -48,6 +55,8 @@ pub struct Trust {
     pub registry_log: String,
     pub authorities: Vec<[u8; 32]>,
     pub max_skew: u64,
+    /// `(origin, public API base URL)` for the logs that can be checked online.
+    pub urls: Vec<(String, String)>,
 }
 
 impl Trust {
@@ -59,12 +68,25 @@ impl Trust {
             .registry()
             .ok_or("the trust policy has no [registry] section")?
             .clone();
+        let urls = p
+            .logs()
+            .filter_map(|l| Some((l.origin.clone(), p.url(&l.origin)?.to_string())))
+            .collect();
         Ok(Self {
             logs: p.logs().cloned().collect(),
             registry_log: r.origin,
             authorities: r.authorities,
             max_skew: DEFAULT_MAX_SKEW,
+            urls,
         })
+    }
+
+    /// The public API base URL of a log, for online checks.
+    pub fn url(&self, origin: &str) -> Option<&str> {
+        self.urls
+            .iter()
+            .find(|u| u.0 == origin)
+            .map(|u| u.1.as_str())
     }
 
     fn log_by_id(&self, id: u32) -> Option<&CheckpointPolicy> {
@@ -79,6 +101,8 @@ impl Trust {
 /// The verdict, most to least favourable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
+    /// Genuine, checked online against the log's latest checkpoint: not corrected or withdrawn.
+    Valid,
     /// Genuine, as of the checkpoint in the code and the registry snapshot.
     ValidOffline,
     /// Genuinely logged, but signed with a key the issuer reported compromised (at
@@ -89,6 +113,15 @@ pub enum Status {
     },
     /// The code has no proof (an online-only code): it can only be checked online.
     NeedsOnline,
+    /// Genuine, but the issuer has since logged a correction: `by` is the newest version.
+    Superseded {
+        by: u64,
+    },
+    /// Genuine, but the issuer has since withdrawn it (entry `by`).
+    Withdrawn {
+        by: u64,
+        reason: Option<Reason>,
+    },
     Invalid,
 }
 
@@ -186,6 +219,8 @@ pub struct Report {
     pub registry_as_of: Option<u64>,
     /// Set by [`Report::check_pdf`] when a PDF file was verified.
     pub pdf: Option<PdfCheck>,
+    /// Set by [`verify_online`].
+    pub online: Option<Online>,
 }
 
 /// What the verifier learned about a PDF file (from `rl_pdf::inspect`).
@@ -216,6 +251,7 @@ impl Report {
             logged_by: None,
             registry_as_of: None,
             pdf: None,
+            online: None,
         }
     }
 
@@ -252,7 +288,10 @@ impl Report {
     /// The time up to which the result holds: corrections and withdrawals logged later are
     /// not known offline.
     pub fn checked_as_of(&self) -> Option<u64> {
-        self.logged_by
+        match &self.online {
+            Some(o) if o.error.is_none() => o.as_of.or(self.logged_by),
+            _ => self.logged_by,
+        }
     }
 }
 
@@ -285,10 +324,28 @@ fn details(p: &Payload, log: Option<&CheckpointPolicy>, reg: &RegistrySnapshot) 
 /// Verifies scanned text offline (technical documentation §15, steps 1–9 and 11). `now` (Unix
 /// seconds) is used only when the trust policy requires no witnesses.
 pub fn verify(text: &str, trust: &Trust, registry: &RegistrySnapshot, now: u64) -> Report {
+    verify_parts(text, trust, registry, now).0
+}
+
+/// What the offline check learned, for the online check to build on.
+pub(crate) struct Parsed<'t> {
+    pub p: Payload,
+    pub log: &'t CheckpointPolicy,
+    pub details: Details,
+    /// The checkpoint in the code, if it has one.
+    pub checkpoint: Option<VerifiedCheckpoint>,
+}
+
+pub(crate) fn verify_parts<'t>(
+    text: &str,
+    trust: &'t Trust,
+    registry: &RegistrySnapshot,
+    now: u64,
+) -> (Report, Option<Parsed<'t>>) {
     // 1. Parse. The entry is rebuilt with the commitment recomputed from salt and claims (4–5).
     let p = match Payload::from_text(text) {
         Ok(p) => p,
-        Err(e) => return Report::invalid(Problem::Unreadable(e), None),
+        Err(e) => return (Report::invalid(Problem::Unreadable(e), None), None),
     };
     // 2. The log, by the key hash in the code. Registry entries are not documents.
     let log = trust
@@ -296,24 +353,37 @@ pub fn verify(text: &str, trust: &Trust, registry: &RegistrySnapshot, now: u64) 
         .filter(|l| l.origin != trust.registry_log);
     let d = details(&p, log, registry);
     let Some(log) = log else {
-        return Report::invalid(Problem::UnknownLog, Some(d));
+        return (Report::invalid(Problem::UnknownLog, Some(d)), None);
     };
     let Some(offline) = &p.offline else {
-        return Report {
+        let report = Report {
             status: Status::NeedsOnline,
             problem: None,
-            details: Some(d),
+            details: Some(d.clone()),
             checkpoint_size: None,
             logged_by: None,
             registry_as_of: registry.as_of(),
             pdf: None,
+            online: None,
         };
+        let parsed = Parsed {
+            p,
+            log,
+            details: d,
+            checkpoint: None,
+        };
+        return (report, Some(parsed));
     };
     // 3. The checkpoint, rebuilt from the policy's names, must meet the policy.
     let note = p.checkpoint_note(log).expect("offline payload");
     let cp = match log.verify(&note) {
         Ok(v) => v,
-        Err(e) => return Report::invalid(Problem::Checkpoint(e.to_string()), Some(d)),
+        Err(e) => {
+            return (
+                Report::invalid(Problem::Checkpoint(e.to_string()), Some(d)),
+                None,
+            );
+        }
     };
     let mut report = Report {
         status: Status::Invalid,
@@ -323,6 +393,7 @@ pub fn verify(text: &str, trust: &Trust, registry: &RegistrySnapshot, now: u64) 
         logged_by: cp.earliest_cosignature(),
         registry_as_of: registry.as_of(),
         pdf: None,
+        online: None,
     };
     // 7. The entry (with the recomputed commitment) is in the tree.
     let leaf = p.leaf_hash();
@@ -337,21 +408,52 @@ pub fn verify(text: &str, trust: &Trust, registry: &RegistrySnapshot, now: u64) 
     {
         report.problem = Some(Problem::NotInLog);
         report.details = Some(d);
-        return report;
+        return (report, None);
     }
-    // 6, 8. Issuer signature, key status at the log time, suspension, schema. The log time is
-    // at most `t`; a key retired after the issue date but before `t` is still fine (retiring
-    // a key is routine, and the sequencer refused the entry if the key was retired then).
     let t = report.logged_by.unwrap_or(now);
+    check_entry(&mut report, &p, &d, registry, t, trust.max_skew);
+    report.details = Some(d.clone());
+    let parsed = Parsed {
+        p,
+        log,
+        details: d,
+        checkpoint: Some(cp),
+    };
+    (report, Some(parsed))
+}
+
+/// The status of an entry as the registry sees it at log time `t`.
+pub(crate) fn entry_status(
+    registry: &RegistrySnapshot,
+    e: &rl_entry::Entry,
+    t: u64,
+) -> Result<DocumentStatus, DocumentProblem> {
+    // The log time is at most `t`; a key retired after the issue date but before `t` is still
+    // fine (retiring a key is routine, and the sequencer refused the entry if the key was
+    // retired then).
     let reg = registry.registry();
-    let mut result = reg.check_document(&p.entry, t);
+    let result = reg.check_document(e, t);
     if result == Err(DocumentProblem::KeyRetired) {
-        let earlier = reg.check_document(&p.entry, p.entry.body.issued_at.min(t));
+        let earlier = reg.check_document(e, e.body.issued_at.min(t));
         if earlier == Ok(DocumentStatus::Valid) {
-            result = earlier;
+            return earlier;
         }
     }
-    match result {
+    result
+}
+
+/// Steps 6, 8 and 9 for an entry known to be in the log by time `t`: sets the status (valid
+/// offline, key compromised) or the problem.
+pub(crate) fn check_entry(
+    report: &mut Report,
+    p: &Payload,
+    d: &Details,
+    registry: &RegistrySnapshot,
+    t: u64,
+    max_skew: u64,
+) {
+    // 6, 8. Issuer signature, key status at the log time, suspension, schema.
+    match entry_status(registry, &p.entry, t) {
         Ok(DocumentStatus::Valid) => report.status = Status::ValidOffline,
         Ok(DocumentStatus::KeyCompromised { revoked_at }) => {
             report.status = Status::KeyCompromised { revoked_at }
@@ -362,18 +464,20 @@ pub fn verify(text: &str, trust: &Trust, registry: &RegistrySnapshot, now: u64) 
             | DocumentProblem::UnknownDocType
             | DocumentProblem::KeyNotYetValid),
         ) if registry.as_of().is_none_or(|r| r < t) => {
+            report.status = Status::Invalid;
             report.problem = Some(Problem::RegistryOutdated(pr))
         }
-        Err(pr) => report.problem = Some(Problem::Registry(pr)),
+        Err(pr) => {
+            report.status = Status::Invalid;
+            report.problem = Some(Problem::Registry(pr))
+        }
     }
     // 9. The issue date is plausible (historic documents are dated by the issuer alone).
-    if report.problem.is_none() && !d.historic && p.entry.body.issued_at > t + trust.max_skew {
+    if report.problem.is_none() && !d.historic && p.entry.body.issued_at > t + max_skew {
         report.status = Status::Invalid;
         report.problem = Some(Problem::IssuedAfterLogging {
             issued_at: p.entry.body.issued_at,
             logged_by: t,
         });
     }
-    report.details = Some(d);
-    report
 }

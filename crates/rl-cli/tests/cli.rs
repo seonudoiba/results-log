@@ -21,6 +21,7 @@ fn demo_documents_verify_from_text_and_images() {
         ("compromised-key", 2),
         ("correction", 0),
         ("online-only", 3),
+        ("withdrawn", 0),
     ] {
         // From the text file.
         let o = rl(&["verify", "--data", "out", &format!("out/{name}.txt")], d);
@@ -141,4 +142,57 @@ fn rl_pdf_plain() -> Vec<u8> {
         rows: &[],
         note: "",
     })
+}
+
+#[test]
+fn demo_documents_verify_online() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    assert!(rl(&["demo", "out"], d).status.success());
+    // The demo trust policy points the log's url at the answers `rl demo` wrote.
+    for (name, code, headline) in [
+        ("genuine", 5, "SUPERSEDED"),
+        ("altered", 1, "NOT VALID"),
+        ("compromised-key", 2, "KEY COMPROMISED"),
+        ("correction", 0, "VALID"),
+        ("online-only", 5, "SUPERSEDED"),
+        ("withdrawn", 6, "WITHDRAWN"),
+    ] {
+        let o = rl(
+            &[
+                "verify",
+                "--data",
+                "out",
+                "--online",
+                &format!("out/{name}.txt"),
+            ],
+            d,
+        );
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(
+            o.status.code(),
+            Some(code),
+            "{name}: {stdout}{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(stdout.contains(headline), "{name}: {stdout}");
+        if name == "genuine" {
+            assert!(stdout.contains("entry 900"), "{stdout}");
+        }
+    }
+    // An unreachable log: the offline result stands, and says the online check failed.
+    let o = rl(
+        &[
+            "verify",
+            "--data",
+            "out",
+            "--online-url",
+            "http://127.0.0.1:9",
+            "out/genuine.txt",
+        ],
+        d,
+    );
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("VALID OFFLINE") && stdout.contains("could not be completed"));
 }

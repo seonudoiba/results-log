@@ -2064,6 +2064,7 @@ dependencies = [
 name = "rl-ffi"
 version = "0.1.0"
 dependencies = [
+ "rl-qr",
  "rl-verify",
  "rqrr",
  "serde_json",
@@ -2109,6 +2110,35 @@ dependencies = [
  "hex",
  "proptest",
  "sha2",
+]
+
+[[package]]
+name = "rl-monitor"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "hex",
+ "reqwest",
+ "rl-entry",
+ "rl-issuer",
+ "rl-merkle",
+ "rl-note",
+ "rl-qr",
+ "rl-registry",
+ "rl-sequencer",
+ "rl-storage",
+ "rl-verify",
+ "rl-witness",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2205,6 +2235,7 @@ dependencies = [
 name = "rl-verify"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "rl-entry",
  "rl-merkle",
  "rl-note",
@@ -2221,6 +2252,8 @@ name = "rl-wasm"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
+ "rl-pdf",
+ "rl-qr",
  "rl-verify",
  "rqrr",
  "wasm-bindgen",

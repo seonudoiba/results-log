@@ -1,8 +1,10 @@
-// Results Log web verifier: scans a QR code and checks it offline with the Rust verifier
-// compiled to WebAssembly. Data files (trust policy, registry snapshot, schemas) are fetched
-// once and cached by the service worker, so the app works without a network afterwards.
+// Results Log web verifier: scans a QR code (or reads a PDF) and checks it offline with the
+// Rust verifier compiled to WebAssembly. Data files (trust policy, registry snapshot, schemas)
+// are fetched once and cached by the service worker, so the app works without a network
+// afterwards. When online, it then asks the log whether the document was since corrected or
+// withdrawn: only the document's log entry number is sent, and the answer is checked here.
 
-import init, { Verifier, is_results_log_code } from "./pkg/rl_wasm.js";
+import init, { Verifier, is_results_log_code, pdf_code } from "./pkg/rl_wasm.js";
 
 const $ = (id) => document.getElementById(id);
 const show = (id, on = true) => { $(id).hidden = !on; };
@@ -13,6 +15,12 @@ let verifier = null;
 let stream = null;
 let scanning = false;
 let detector = null;
+// Increases with every check, so a slow online answer for an earlier one is ignored.
+let checkId = 0;
+// Relative online URLs in the trust policy are relative to the data folder it came from.
+const dataBase = new URL("data/", location.href);
+const ONLINE_KEY = "rl-online-checks";
+const onlineEnabled = () => localStorage.getItem(ONLINE_KEY) !== "off";
 
 // The Rust QR decoder runs in a worker: it takes seconds on large codes and would freeze the page.
 let worker = null;
@@ -107,7 +115,7 @@ async function decode(source, w, h, maxSide = 1200) {
 async function startCamera() {
   scanError("");
   if (!navigator.mediaDevices?.getUserMedia) {
-    scanError("This browser cannot use the camera here. Use “Choose a photo” instead (the camera needs an https:// address).");
+    scanError("This browser cannot use the camera here. Use “Photo or PDF” instead (the camera needs an https:// address).");
     return;
   }
   try {
@@ -116,7 +124,7 @@ async function startCamera() {
       audio: false,
     });
   } catch (e) {
-    scanError(`Camera not available: ${e.message}. You can use “Choose a photo” instead.`);
+    scanError(`Camera not available: ${e.message}. You can use “Photo or PDF” instead.`);
     return;
   }
   const video = $("video");
@@ -153,16 +161,60 @@ async function loop() {
 
 // --- Results --------------------------------------------------------------------------------
 
-function check(text) {
-  const report = JSON.parse(verifier.verify(text, Date.now() / 1000));
-  render(report);
-  if (navigator.vibrate) navigator.vibrate(report.status === "valid_offline" ? 60 : [60, 60, 60]);
+const GOOD = new Set(["valid", "valid_offline"]);
+
+async function check(text, pdf = null) {
+  const id = ++checkId;
+  const now = () => Date.now() / 1000;
+  let report = JSON.parse(verifier.verify_document(text, now(), pdf, null, null));
+  const url = report.status !== "invalid" && onlineEnabled() && navigator.onLine
+    ? verifier.online_url(text)
+    : null;
+  render(report, url ? "Checking online for later corrections or withdrawal…" : "");
+  if (!url) {
+    buzz(report);
+    return;
+  }
+  let answer = null;
+  let error = null;
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 15000);
+    const r = await fetch(new URL(url, dataBase), { cache: "no-store", signal: ctl.signal });
+    clearTimeout(timer);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    answer = await r.text();
+  } catch (e) {
+    error = e.name === "AbortError" ? "no answer within 15 seconds" : String(e.message || e);
+  }
+  if (id !== checkId) return;
+  report = JSON.parse(verifier.verify_document(text, now(), pdf, answer, error));
+  render(report, "");
+  buzz(report);
 }
 
-function render(r) {
+function buzz(report) {
+  if (navigator.vibrate) navigator.vibrate(GOOD.has(report.status) ? 60 : [60, 60, 60]);
+}
+
+function render(r, onlineNote) {
   $("verdict").className = `verdict ${r.status}`;
   $("headline").textContent = r.headline;
   $("message").textContent = r.message;
+  $("online-status").textContent = onlineNote;
+  show("online-status", !!onlineNote);
+  const later = r.online?.supersessions ?? [];
+  show("later", later.length > 0);
+  const ul = $("later-list");
+  ul.replaceChildren();
+  for (const s of later) {
+    const li = document.createElement("li");
+    const what = s.kind === "withdrawal" ? "Withdrawn" : "Corrected";
+    const why = s.reason ? ` (${s.reason})` : "";
+    const check = s.check === "verified" ? "" : " (not verified)";
+    li.textContent = `${what}${why} on ${s.issued_at_text}: log entry ${s.index}${check}`;
+    ul.append(li);
+  }
   const d = r.details;
   show("details", !!d);
   if (d) {
@@ -179,9 +231,11 @@ function render(r) {
       dd.textContent = c.value;
       dl.append(dt, dd);
     }
+    const pdfNote = r.pdf === "matches" ? " The PDF file is the one the issuer logged." : "";
     $("where").textContent = `Log entry ${d.document.index}` +
       (d.document.log ? ` in ${d.document.log}` : "") +
-      (r.registry_as_of ? `. Issuer registry as of ${fmtTime(r.registry_as_of)}.` : ".");
+      (r.online && !r.online.error && r.online.as_of ? `. Checked online as of ${fmtTime(r.online.as_of)}` : "") +
+      (r.registry_as_of ? `. Issuer registry as of ${fmtTime(r.registry_as_of)}.` : ".") + pdfNote;
   }
   screen("result");
   window.scrollTo(0, 0);
@@ -204,6 +258,18 @@ $("photo").onchange = async (e) => {
   if (!file) return;
   scanError("");
   scanStatus("Reading the code…");
+  if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const text = pdf_code(bytes);
+      scanStatus("");
+      check(text, bytes);
+    } catch (err) {
+      scanStatus("");
+      scanError(String(err.message || err));
+    }
+    return;
+  }
   try {
     const bmp = await createImageBitmap(file);
     const text = await decode(bmp, bmp.width, bmp.height);
@@ -215,6 +281,9 @@ $("photo").onchange = async (e) => {
     scanError(`Could not read that image: ${err.message}`);
   }
 };
+
+$("online-checks").checked = onlineEnabled();
+$("online-checks").onchange = (e) => localStorage.setItem(ONLINE_KEY, e.target.checked ? "on" : "off");
 
 const updateNet = () => show("net", !navigator.onLine);
 addEventListener("online", updateNet);

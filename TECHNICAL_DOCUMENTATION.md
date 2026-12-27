@@ -387,8 +387,23 @@ Verifiers carry a snapshot of the registry (it is small: about 1 KB per issuer) 
 * **Correction**: a new entry with `kind = 2`, `supersedes = <old index>` and a reason. The new document gets its own QR code.
 * **Withdrawal** (a degree revoked for fraud): an entry with `kind = 3`, `supersedes = <old index>`, `reason = 4`, and a
   commitment of zeros (there is no new document).
-* The **supersession index** (`GET /supersessions/<index>`) maps an index to the entries that supersede it. It is
+* The **supersession index** (`GET /v1/supersessions/<index>`) maps an index to the entries that supersede it. It is
   derived from the log, so any monitor can rebuild it and compare; an index that hides a supersession is detectable.
+  Only the newest version of a document can be superseded, so the supersessions of a document form a chain; the
+  answer gives the whole chain, oldest first, against the latest checkpoint:
+
+  ```json
+  {"index": 412, "tree_size": 1200, "checkpoint": "<cosigned checkpoint note>",
+   "inclusion_proof": ["<base64>", ...],          // of entry 412 in tree_size
+   "consistency_proof": ["<base64>", ...],        // from ?from=<size> (the code's checkpoint) to tree_size
+   "supersessions": [{"index": 900, "entry": "<base64 entry>", "inclusion_proof": [...]}]}
+  ```
+
+  The verifier checks every part (`rl_verify::verify_online`): the checkpoint against the trust policy, consistency
+  with the code's checkpoint, each entry's inclusion, that it supersedes the one before it, comes from the same issuer
+  and is signed with a key valid when it was logged. A dishonest index can only leave entries out. A superseding entry
+  signed with a key reported compromised is shown but does not change the verdict (a thief must not be able to
+  withdraw genuine documents).
 * Offline verification cannot know about later supersessions. The verifier always shows "checked offline against the
   log as of <checkpoint time>; go online to check for later corrections". Online verification does the extra lookup.
 
@@ -484,9 +499,14 @@ spots a paper that was altered but carries a genuine code from another document.
 
 * **Issuer monitor** (in the issuer SDK): the issuer stores every index it submitted. The monitor tails the log and
   raises an alarm for any entry signed with the issuer's key that it did not submit (sign of key theft).
-* **Public monitor**: checks every checkpoint is consistent with the previous one, entries are well-formed, signatures
-  verify, `issued_at` rules hold, and rebuilds the supersession index to compare with the operator's.
-* **Registry monitor**: alerts issuers when a `key.add` or `key.revoke` appears for them.
+* **Public monitor** (`rl-monitor`): checks every checkpoint is consistent with the previous one (by extending its
+  copy of the tree's right edge with the new entries and comparing the root), entries are well-formed, signatures
+  verify with a key valid at log time, `issued_at` rules hold and supersessions follow the rules of §13, and rebuilds
+  the supersession index to compare with the operator's: for each supersession it finds, the operator's answer must
+  list that entry.
+* **Registry monitor** (part of `rl-monitor`): reports a notice when a registry entry for a watched issuer appears
+  (`key.add`, `key.revoke`, suspension), and an alarm if the registry log is rewritten or holds an entry that breaks
+  the registry rules.
 
 Monitors read the static tiles only; they need no special access.
 
@@ -517,7 +537,7 @@ Rate limits per issuer (default 50 entries/s, burst 1,000) and a daily quota tie
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/supersessions/<index>` | Entries superseding an index |
+| `GET /v1/supersessions/<index>?from=<size>` | Entries superseding an index, with proofs against the latest checkpoint (§13) |
 | `GET /v1/consistency?from=&to=` | Consistency proof (also derivable from tiles) |
 | `POST /v1/verify` | Server-side verification of a payload (for bulk verifiers) |
 

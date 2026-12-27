@@ -389,6 +389,35 @@ pub fn verify_consistency(
     Ok(())
 }
 
+/// Appends a leaf hash to a tree's frontier: the hashes of its complete subtrees, largest
+/// first (what [`subtrees`]`(0, size)` names). `size` is the tree size before the leaf.
+///
+/// A monitor keeps only the frontier, extends it with every entry it reads, and compares
+/// [`frontier_root`] with the signed root: that proves the entries are the log's and that the
+/// new tree extends the old one.
+pub fn frontier_push(frontier: &mut Vec<Hash>, size: u64, leaf: Hash) {
+    let mut h = leaf;
+    let mut s = size;
+    while s & 1 == 1 {
+        let left = frontier.pop().expect("frontier matches size");
+        h = node_hash(&left, &h);
+        s >>= 1;
+    }
+    frontier.push(h);
+}
+
+/// The root of the tree a frontier describes.
+pub fn frontier_root(frontier: &[Hash]) -> Hash {
+    let mut it = frontier.iter().rev();
+    let Some(mut r) = it.next().copied() else {
+        return EMPTY_ROOT;
+    };
+    for f in it {
+        r = node_hash(f, &r);
+    }
+    r
+}
+
 /// An append-only in-memory tree that keeps every stored hash.
 ///
 /// Useful for tests and as the sequencer's working copy of the right edge.

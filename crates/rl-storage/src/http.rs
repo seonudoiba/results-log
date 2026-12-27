@@ -53,3 +53,37 @@ impl Storage for HttpStorage {
         }
     }
 }
+
+/// A log's public files, either in a local directory (`file:///path` or a plain path) or over
+/// HTTP(S): what a monitor or verifier tool is pointed at.
+#[derive(Clone)]
+pub enum PublicFiles {
+    Fs(crate::FsStorage),
+    Http(HttpStorage),
+}
+
+impl PublicFiles {
+    pub fn open(location: &str, timeout: Duration) -> io::Result<Self> {
+        if location.starts_with("http://") || location.starts_with("https://") {
+            return HttpStorage::new(location, timeout).map(Self::Http);
+        }
+        let p = location.strip_prefix("file://").unwrap_or(location);
+        Ok(Self::Fs(crate::FsStorage::new(p)))
+    }
+}
+
+impl Storage for PublicFiles {
+    async fn put(&self, path: &str, data: Vec<u8>, cache: CachePolicy) -> io::Result<()> {
+        match self {
+            Self::Fs(s) => s.put(path, data, cache).await,
+            Self::Http(s) => s.put(path, data, cache).await,
+        }
+    }
+
+    async fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        match self {
+            Self::Fs(s) => s.get(path).await,
+            Self::Http(s) => s.get(path).await,
+        }
+    }
+}

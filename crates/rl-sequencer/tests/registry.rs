@@ -400,6 +400,24 @@ async fn supersession_rules() {
     let wd = w.doc(withdrawal(K1, t, 8, c2)).await.unwrap();
     assert!(rejected(w.doc(correction(K1, t, 9, c2)).await).contains("withdrawn"));
     assert!(rejected(w.doc(correction(K1, t, 10, wd)).await).contains("cannot be superseded"));
+
+    // The supersession index: one link per entry, rejected entries left out.
+    let by = |i: u64| {
+        let s = &w.doc_seq;
+        async move {
+            s.find(&rl_sequencer::validators::supersession_key(i))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(j, _)| j)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(by(a).await, [c1]);
+    assert_eq!(by(c1).await, [c2]);
+    assert_eq!(by(c2).await, [wd]);
+    assert!(by(wd).await.is_empty());
+    assert!(by(theirs).await.is_empty());
 }
 
 #[tokio::test]

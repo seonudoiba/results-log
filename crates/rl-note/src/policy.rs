@@ -3,6 +3,8 @@
 //! ```toml
 //! [log."results.example.org/log/1"]
 //! key = "results.example.org/log/1+a1b2c3d4+AaBb..."
+//! # Optional: where the log's public API is, for online checks (§13, §15).
+//! url = "https://results.example.org/log/1"
 //! witnesses_required = 2
 //! witnesses = [
 //!   "witness.example.net/w1+e5f6a7b8+...",
@@ -62,6 +64,7 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 #[serde(deny_unknown_fields)]
 struct LogEntry {
     key: String,
+    url: Option<String>,
     witnesses_required: usize,
     #[serde(default)]
     witnesses: Vec<String>,
@@ -71,6 +74,7 @@ struct LogEntry {
 #[derive(Clone, Debug)]
 pub struct TrustPolicy {
     logs: BTreeMap<String, CheckpointPolicy>,
+    urls: BTreeMap<String, String>,
     registry: Option<RegistryTrust>,
 }
 
@@ -78,6 +82,7 @@ impl TrustPolicy {
     pub fn from_toml(s: &str) -> Result<Self, String> {
         let file: File = toml::from_str(s).map_err(|e| e.to_string())?;
         let mut logs = BTreeMap::new();
+        let mut urls = BTreeMap::new();
         for (origin, e) in file.log {
             let err = |m: String| format!("log {origin:?}: {m}");
             let log_key = Verifier::from_vkey(&e.key).map_err(|x| err(format!("key: {x}")))?;
@@ -110,6 +115,12 @@ impl TrustPolicy {
                     e.witnesses_required,
                     witnesses.len()
                 )));
+            }
+            if let Some(u) = e.url {
+                if u.trim().is_empty() {
+                    return Err(err("url is empty".into()));
+                }
+                urls.insert(origin.clone(), u.trim_end_matches('/').to_string());
             }
             logs.insert(
                 origin.clone(),
@@ -148,7 +159,11 @@ impl TrustPolicy {
                 })
             }
         };
-        Ok(Self { logs, registry })
+        Ok(Self {
+            logs,
+            urls,
+            registry,
+        })
     }
 
     pub fn registry(&self) -> Option<&RegistryTrust> {
@@ -157,6 +172,11 @@ impl TrustPolicy {
 
     pub fn log(&self, origin: &str) -> Option<&CheckpointPolicy> {
         self.logs.get(origin)
+    }
+
+    /// The log's public API base URL (no trailing slash), if the policy gives one.
+    pub fn url(&self, origin: &str) -> Option<&str> {
+        self.urls.get(origin).map(String::as_str)
     }
 
     pub fn logs(&self) -> impl Iterator<Item = &CheckpointPolicy> {

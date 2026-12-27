@@ -30,10 +30,12 @@ pub trait EntryValidator: Send + Sync + 'static {
     /// Called for each entry once its batch is durably committed, in log order.
     fn committed(&self, _index: u64, _entry: &[u8]) {}
 
-    /// A key under which the entry can be found later (`/v1/entries`), or `None`. For document
-    /// logs: issuer id ‖ `doc_ref`, so issuers find their entries by document number.
-    fn lookup_key(&self, _entry: &[u8]) -> Option<Vec<u8>> {
-        None
+    /// Keys under which the entry can be found later ([`crate::Sequencer::find`]). For
+    /// document logs: issuer id ‖ `doc_ref`, so issuers find their entries by document number
+    /// (`/v1/entries`), and [`crate::validators::supersession_key`] of the entry it supersedes
+    /// (`/v1/supersessions`).
+    fn lookup_keys(&self, _entry: &[u8]) -> Vec<Vec<u8>> {
+        Vec::new()
     }
 
     /// If true, [`EntryValidator::committed`] is also called for every entry already in the

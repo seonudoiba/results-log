@@ -8,7 +8,7 @@
 
 use crate::ledger::{Alarm, Ledger, MonitorState};
 use rl_entry::Entry;
-use rl_merkle::{EMPTY_ROOT, Hash, HashReader, leaf_hash, node_hash, subtrees};
+use rl_merkle::{EMPTY_ROOT, Hash, HashReader, leaf_hash, subtrees};
 use rl_note::CheckpointPolicy;
 use rl_sequencer::proofs::{read_entries, with_tiles};
 use rl_storage::Storage;
@@ -54,29 +54,7 @@ pub struct Run {
     pub alarms: Vec<Alarm>,
 }
 
-/// Appends a leaf to a frontier of a tree of `size` leaves.
-pub fn frontier_push(frontier: &mut Vec<Hash>, size: u64, leaf: Hash) {
-    let mut h = leaf;
-    let mut s = size;
-    while s & 1 == 1 {
-        let left = frontier.pop().expect("frontier matches size");
-        h = node_hash(&left, &h);
-        s >>= 1;
-    }
-    frontier.push(h);
-}
-
-/// The root of the tree a frontier describes.
-pub fn frontier_root(frontier: &[Hash]) -> Hash {
-    let mut it = frontier.iter().rev();
-    let Some(mut r) = it.next().copied() else {
-        return EMPTY_ROOT;
-    };
-    for f in it {
-        r = node_hash(f, &r);
-    }
-    r
-}
+pub use rl_merkle::{frontier_push, frontier_root};
 
 pub struct Monitor<S> {
     storage: S,

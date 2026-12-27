@@ -1,0 +1,41 @@
+[package]
+name = "rl-monitor"
+description = "Results Log public monitor: checks the logs from their public files and audits the supersession index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rl-monitor"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = "0.13.5"
+rl-entry = { path = "../rl-entry" }
+rl-merkle = { path = "../rl-merkle" }
+rl-note = { path = "../rl-note", features = ["policy"] }
+rl-registry = { path = "../rl-registry" }
+rl-sequencer = { path = "../rl-sequencer" }
+rl-storage = { path = "../rl-storage", features = ["http"] }
+rl-verify = { path = "../rl-verify", features = ["std"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.55.0", features = ["full"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[dev-dependencies]
+axum = "0.8.9"
+futures = "0.3.34"
+hex = "0.4.3"
+rl-issuer = { path = "../rl-issuer" }
+rl-qr = { path = "../rl-qr" }
+rl-witness = { path = "../rl-witness" }
+serde_json = "1.0.157"
+sha2 = "0.11.0"
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

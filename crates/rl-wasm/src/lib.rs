@@ -1,8 +1,14 @@
 //! The verifier for the web page: `new Verifier(trustToml, registrySnapshot, schemasJson)`,
 //! then `verifier.verify(scannedText, nowSeconds)` returns the JSON report (a string).
+//!
+//! Online checks (corrections, withdrawals): fetch `verifier.online_url(text)` (relative URLs
+//! are relative to the trust policy) and pass the answer, or the error, to
+//! `verifier.verify_document(text, now, pdf, answerJson, error)`. A PDF with an embedded code:
+//! `pdf_code(bytes)` gives the code's text; pass the bytes to `verify_document` too, which also
+//! checks the file was not changed since it was issued.
 
 use rl_verify::schema::Schemas;
-use rl_verify::{RegistrySnapshot, Trust};
+use rl_verify::{OnlineStatus, PdfFacts, RegistrySnapshot, Trust};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -48,6 +54,53 @@ impl Verifier {
         .to_string()
     }
 
+    /// Where to fetch the log's online answer for this code, if the trust policy gives the log
+    /// a URL. Only the document's index (and its checkpoint's size) is in it.
+    pub fn online_url(&self, text: &str) -> Option<String> {
+        rl_verify::online_url(text, &self.trust)
+    }
+
+    /// Checks a code, with the log's online answer (JSON) or the error fetching it if an
+    /// online check was attempted, and the PDF file it came from, if any. Returns the JSON
+    /// report.
+    pub fn verify_document(
+        &self,
+        text: &str,
+        now_seconds: f64,
+        pdf: Option<Vec<u8>>,
+        online_json: Option<String>,
+        online_error: Option<String>,
+    ) -> String {
+        let now = now_seconds.max(0.0) as u64;
+        let answer = match (online_json, online_error) {
+            (Some(j), _) => Some(OnlineStatus::from_json(&j)),
+            (None, Some(e)) => Some(Err(e)),
+            (None, None) => None,
+        };
+        let mut report = match &answer {
+            Some(a) => rl_verify::verify_online(
+                text,
+                &self.trust,
+                &self.registry,
+                now,
+                a.as_ref().map_err(String::as_str),
+            ),
+            None => rl_verify::verify(text, &self.trust, &self.registry, now),
+        };
+        if let Some(pdf) = pdf
+            && let Ok(Some(e)) = rl_pdf::inspect(&pdf)
+        {
+            report.check_pdf(
+                &PdfFacts {
+                    intact: e.intact,
+                    original_sha256: e.original_sha256,
+                },
+                self.schemas.as_ref(),
+            );
+        }
+        report.to_json(self.schemas.as_ref()).to_string()
+    }
+
     /// When the registry copy was last current (Unix seconds), if known.
     #[wasm_bindgen(getter)]
     pub fn registry_as_of(&self) -> Option<f64> {
@@ -82,6 +135,21 @@ pub fn scan_rgba(rgba: &[u8], width: u32, height: u32) -> Option<String> {
         .find(|c| is_results_log_code(c))
         .or(codes.first())
         .cloned()
+}
+
+/// The code embedded in a PDF (technical documentation §14.3), as scanned text.
+#[wasm_bindgen]
+pub fn pdf_code(pdf: &[u8]) -> Result<String, JsError> {
+    let e = rl_pdf::inspect(pdf)
+        .map_err(|e| JsError::new(&e.to_string()))?
+        .ok_or_else(|| {
+            JsError::new("this PDF has no Results Log code attached: scan the printed code instead")
+        })?;
+    Ok(format!(
+        "{}{}",
+        rl_qr::PREFIX,
+        rl_qr::base45::encode(&e.payload)
+    ))
 }
 
 /// Whether text looks like a Results Log code (for the scanner to skip other QR codes).

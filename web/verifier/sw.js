@@ -2,7 +2,7 @@
 // App files: cache first (a new VERSION replaces them). Data files (trust policy, registry
 // snapshot, schemas): network first, so the registry copy is refreshed whenever online.
 
-const VERSION = "rl-verifier-v1";
+const VERSION = "rl-verifier-v2";
 const APP = [
   "./",
   "index.html",
@@ -33,6 +33,8 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET" || url.origin !== location.origin) return;
+  // The log's online answers must be fresh: never cache them.
+  if (url.pathname.includes("/v1/")) return;
   if (url.pathname.includes("/data/")) {
     e.respondWith(
       fetch(e.request)

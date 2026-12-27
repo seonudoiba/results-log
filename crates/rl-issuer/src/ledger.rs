@@ -235,8 +235,7 @@ impl Ledger {
                     Ok(MonitorState {
                         size: r.get::<_, i64>(0)? as u64,
                         root: hash(r.get(1)?)?,
-                        frontier: f
-                            .as_chunks::<32>().0.to_vec(),
+                        frontier: f.as_chunks::<32>().0.to_vec(),
                     })
                 },
             )

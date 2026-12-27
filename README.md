@@ -15,7 +15,7 @@ licences, permits), checkable offline from a QR code.
 | M3 Witness binary and protocol; trust policy | Done |
 | M4 QR format, `rl-verify`, web PWA, CLI, mobile binding | Done; the acceptance test (a printed document verified offline on a mid-range Android phone) needs a phone |
 | M5 Issuer SDK, sidecar, PDF embedding, issuer monitor | Done; the acceptance (a pilot issuer issuing from its own system) is covered end to end by `crates/rl-issuer/tests/pilot.rs`, and next needs a real institution |
-| M6 Supersession index, public monitor, online verification | Not started |
+| M6 Supersession index, public monitor, online verification | Done; the acceptance (a correction shown as superseding on the verifier) is covered end to end by `crates/rl-monitor/tests/m6.rs`, and works in the web verifier with the demo |
 
 ## Crates
 
@@ -30,10 +30,11 @@ licences, permits), checkable offline from a QR code.
 | `rl-sequencer` | Pending pool (SQLite), batching, tile writing, signed checkpoints, startup consistency checks, HTTP API; document and registry validators; registry follower; witness client |
 | `rl-witness` | C2SP `tlog-witness` server: cosigns only checkpoints that extend what it already cosigned; keeps evidence of refused forks |
 | `rl-qr` | QR payload (compact CBOR, Base45, `RL1:`), rebuilt checkpoint notes, QR drawing (`render` feature) (`no_std`) |
-| `rl-verify` | The offline verifier: trust policy, registry snapshots, verdicts and reports; `demo` feature builds a complete example (`no_std` without `std`) |
+| `rl-verify` | The verifier: offline checks, online checks against the log's answer (corrections, withdrawals), trust policy, registry snapshots, verdicts and reports; `demo` feature builds a complete example (`no_std` without `std`) |
 | `rl-pdf` | Stamps the QR code into a PDF and attaches the payload as an incremental update; detects any later change to the file |
 | `rl-issuer` | Issuer SDK, local ledger, `rl-issuer` CLI (keygen, issue, correct, withdraw, CSV batch, lookup, recover), sidecar HTTP API and issuer monitor |
-| `rl-cli` | `rl`: verify (text, file, image or PDF), draw QR codes, download registry snapshots, write the demo |
+| `rl-monitor` | `rl-monitor`: the public monitor; checks both logs from their public files, rebuilds the supersession index and compares it with the operator's |
+| `rl-cli` | `rl`: verify offline or online (text, file, image or PDF), draw QR codes, download registry snapshots, write the demo |
 | `rl-wasm` | The verifier and a QR decoder for the browser (`web/verifier`) |
 | `rl-ffi` | The verifier for Android and iOS through uniffi |
 
@@ -88,15 +89,24 @@ forks cannot get cosignatures for the fork. Verifiers check checkpoints against 
 Try everything without running a log:
 
 ```sh
-cargo run -p rl-cli -- demo demo/          # trust policy, registry snapshot, schemas, 5 documents
+cargo run -p rl-cli -- demo demo/          # trust policy, registry snapshot, schemas, 6 documents
 cargo run -p rl-cli -- verify --data demo demo/genuine.png     # VALID OFFLINE
 cargo run -p rl-cli -- verify --data demo demo/altered.txt     # NOT VALID
+cargo run -p rl-cli -- verify --data demo --online demo/genuine.png   # SUPERSEDED (corrected later)
+cargo run -p rl-cli -- verify --data demo --online demo/withdrawn.pdf # WITHDRAWN
 ```
 
 `rl verify` reads the code's text, a text file, a PNG/JPEG of the code or a PDF with the code
 embedded (it then also checks the file was not changed after issue and, if the schema has a
 `pdf_sha256` field, that it is the file the issuer logged); exit status 0 valid,
-1 not valid, 2 issuer key compromised, 3 needs an online check. A real verifier needs the trust
+1 not valid, 2 issuer key compromised, 3 needs an online check, 5 superseded by a correction,
+6 withdrawn.
+
+Offline, a check holds as of the checkpoint in the code. `--online` also asks the log
+(`GET <url>/v1/supersessions/<index>`, the `url` of the log in the trust policy) for its latest
+checkpoint, a consistency proof from the code's checkpoint and the entries that supersede the
+document, and checks all of it, so the service can leave a correction out but not invent one
+(the public monitor catches the first). Only the document's index is sent. A real verifier needs the trust
 policy (`config/trust-policy.example.toml`, with its `[registry]` section) and a registry
 snapshot: `rl registry-snapshot https://registry.example.org/log --trust trust.toml registry.snapshot`.
 
@@ -141,6 +151,24 @@ It also has `POST /v1/correct`, `POST /v1/withdraw`, `GET /v1/documents?doc_numb
 `GET /v1/documents/{index}` (reprint with a fresh proof) and `POST /v1/monitor`. Binary outputs
 are base64.
 
+## Monitor the logs
+
+Anyone can run the public monitor; it needs only the logs' public files.
+
+```sh
+cp config/rl-monitor.example.toml rl-monitor.toml   # the logs' URLs and the trust policy
+rl-monitor run --once        # or without --once: every 5 minutes; exit status 2 on alarms
+rl-monitor alarms            # everything it has raised
+rl-monitor supersessions 412 # the corrections of entry 412, from its own index
+```
+
+Each run checks that both logs only grow (no rollback or fork, by extending its own copy of the
+tree's edge and comparing the root with the cosigned checkpoint), that every new entry is one the
+log should have accepted (well-formed, signed with a registered key valid when logged, not dated
+after it was logged, superseding only the same issuer's newest version), and that the operator's
+supersession index lists every correction and withdrawal it found. Registry changes for the
+issuers under `[watch]` (keys added or revoked, suspensions) are reported as notices.
+
 ### Web verifier
 
 ```sh
@@ -149,7 +177,10 @@ sh web/verifier/build.sh                   # builds pkg/; installs the demo data
 cd web/verifier && python -m http.server 8000
 ```
 
-An installable, offline page (service worker) that scans with the camera. It uses the browser's
+An installable, offline page (service worker) that scans with the camera or reads a photo or a
+PDF. When online it then checks for later corrections and withdrawals (a setting turns this off).
+With the demo data the online answers are static files, so `genuine` shows as superseded and
+`withdrawn` as withdrawn. It uses the browser's
 `BarcodeDetector` where there is one (Chrome on Android) and otherwise the Rust decoder in a Web
 Worker (slower: seconds per code). The camera and offline mode need https or `localhost`, so to
 test on a phone, serve `web/verifier` from an https host (GitHub Pages works), then open
@@ -158,7 +189,8 @@ test on a phone, serve `web/verifier` from an https host (GitHub Pages works), t
 ### Mobile
 
 `rl-ffi` exposes `Verifier(trustToml, registrySnapshot, schemasJson).verify(text, now)`,
-returning the same JSON report as the web page. Generate Kotlin bindings with
+returning the same JSON report as the web page, and `onlineUrl(text)` with
+`verifyOnline(text, now, answerJson, error)` for the online check. Generate Kotlin bindings with
 `cargo run -p rl-ffi --features bindgen --bin uniffi-bindgen -- generate --library <librl_ffi.so> --language kotlin --out-dir out`
 after building the library for Android targets (for example with `cargo ndk`).
 

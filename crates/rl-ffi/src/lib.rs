@@ -3,6 +3,8 @@
 //! ```kotlin
 //! val verifier = Verifier(trustToml, registrySnapshot, schemasJson)
 //! val reportJson = verifier.verify(scannedText, System.currentTimeMillis() / 1000)
+//! // Online (later corrections and withdrawals): fetch verifier.onlineUrl(scannedText), then
+//! val online = verifier.verifyOnline(scannedText, now, answerJson, null) // or (…, null, error)
 //! ```
 //!
 //! The report is the same JSON the web verifier shows (`rl_verify::Report::to_json`), so the
@@ -10,7 +12,7 @@
 //! Android, Vision on iOS); [`scan_luma`] is a fallback.
 
 use rl_verify::schema::Schemas;
-use rl_verify::{RegistrySnapshot, Trust};
+use rl_verify::{OnlineStatus, RegistrySnapshot, Trust};
 use std::sync::Arc;
 
 uniffi::setup_scaffolding!();
@@ -72,6 +74,36 @@ impl Verifier {
             .to_string()
     }
 
+    /// Where to fetch the log's online answer for this code, if the trust policy gives the log
+    /// a URL (relative URLs are relative to where the trust policy came from).
+    pub fn online_url(&self, text: String) -> Option<String> {
+        rl_verify::online_url(&text, &self.trust)
+    }
+
+    /// Checks scanned text with the log's online answer (JSON), or the error fetching it;
+    /// returns the JSON report.
+    pub fn verify_online(
+        &self,
+        text: String,
+        now_seconds: u64,
+        answer_json: Option<String>,
+        error: Option<String>,
+    ) -> String {
+        let answer = match answer_json {
+            Some(j) => OnlineStatus::from_json(&j),
+            None => Err(error.unwrap_or_else(|| "no answer".into())),
+        };
+        rl_verify::verify_online(
+            &text,
+            &self.trust,
+            &self.registry,
+            now_seconds,
+            answer.as_ref().map_err(String::as_str),
+        )
+        .to_json(self.schemas.as_ref())
+        .to_string()
+    }
+
     /// When the registry copy was last current (Unix seconds), if known.
     pub fn registry_as_of(&self) -> Option<u64> {
         self.registry.as_of()
@@ -112,6 +144,19 @@ mod tests {
                 serde_json::from_str(&v.verify(doc.text.clone(), rl_verify::demo::TD + 1000))
                     .unwrap();
             assert_eq!(j["status"], doc.expect, "{}", doc.name);
+        }
+        for doc in &d.documents {
+            let i = rl_qr::Payload::from_text(&doc.text).unwrap().index;
+            let answer = d.online.iter().find(|o| o.0 == i).map(|o| o.1.clone());
+            assert!(v.online_url(doc.text.clone()).is_some());
+            let j: serde_json::Value = serde_json::from_str(&v.verify_online(
+                doc.text.clone(),
+                rl_verify::demo::TD + 1000,
+                answer,
+                None,
+            ))
+            .unwrap();
+            assert_eq!(j["status"], doc.expect_online, "{}", doc.name);
         }
         assert!(Verifier::new("junk".into(), vec![], None).is_err());
     }

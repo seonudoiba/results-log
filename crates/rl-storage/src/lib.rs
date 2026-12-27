@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "http")]
-pub use http::HttpStorage;
+pub use http::{HttpStorage, PublicFiles};
 #[cfg(feature = "object_store")]
 mod object;
 #[cfg(feature = "object_store")]

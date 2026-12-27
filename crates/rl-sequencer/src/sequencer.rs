@@ -375,7 +375,7 @@ impl<S: Storage> Sequencer<S> {
                         out.meta.extend(meta);
                         let i = next.push(row.entry.clone());
                         out.integrated.push((row.leaf_hash, i));
-                        if let Some(k) = inner.validator.lookup_key(&row.entry) {
+                        for k in inner.validator.lookup_keys(&row.entry) {
                             out.keys.push((k, i));
                         }
                         entries.push(row.entry);
@@ -590,7 +590,7 @@ impl<S: Storage> Sequencer<S> {
     }
 
     /// Inclusion proof for `index` in the published tree of `size`.
-    /// Published entries with this lookup key (see [`EntryValidator::lookup_key`]): their
+    /// Published entries with this lookup key (see [`EntryValidator::lookup_keys`]): their
     /// indices and bytes.
     pub async fn find(&self, key: &[u8]) -> Result<Vec<(u64, Vec<u8>)>, Error> {
         let size = self.latest().size;
