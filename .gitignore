@@ -5,6 +5,7 @@ target/
 /rl-witness.toml
 /witness.db*
 /web/verifier/pkg/
+/web/verifier/pkg-pdf/
 /web/verifier/data/
 /demo/
 /PRD.md

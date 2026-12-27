@@ -2252,10 +2252,17 @@ name = "rl-wasm"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
- "rl-pdf",
- "rl-qr",
  "rl-verify",
  "rqrr",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "rl-wasm-pdf"
+version = "0.1.0"
+dependencies = [
+ "rl-pdf",
+ "rl-qr",
  "wasm-bindgen",
 ]
 

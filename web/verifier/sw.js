@@ -1,8 +1,10 @@
 // Service worker: keeps the app and its data on the device so checks work offline.
 // App files: cache first (a new VERSION replaces them). Data files (trust policy, registry
 // snapshot, schemas): network first, so the registry copy is refreshed whenever online.
+// The PDF reader (pkg-pdf/) is not fetched at install, to keep the first visit light: it is
+// cached the first time a PDF is opened.
 
-const VERSION = "rl-verifier-v2";
+const VERSION = "rl-verifier-v3";
 const APP = [
   "./",
   "index.html",
@@ -49,5 +51,18 @@ self.addEventListener("fetch", (e) => {
     );
     return;
   }
-  e.respondWith(caches.match(e.request, { ignoreSearch: true }).then((r) => r ?? fetch(e.request)));
+  const lazy = url.pathname.includes("/pkg-pdf/");
+  e.respondWith(
+    caches.match(e.request, { ignoreSearch: true }).then(
+      (r) =>
+        r ??
+        fetch(e.request).then((resp) => {
+          if (lazy && resp.ok) {
+            const copy = resp.clone();
+            caches.open(VERSION).then((c) => c.put(e.request, copy));
+          }
+          return resp;
+        }),
+    ),
+  );
 });

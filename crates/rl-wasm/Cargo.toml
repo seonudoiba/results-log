@@ -11,8 +11,6 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rl-pdf = { path = "../rl-pdf" }
-rl-qr = { path = "../rl-qr" }
 rl-verify = { path = "../rl-verify", features = ["std"] }
 rqrr = { version = "0.11.0", default-features = false }
 wasm-bindgen = "0.2.130"

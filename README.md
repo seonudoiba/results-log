@@ -36,6 +36,7 @@ licences, permits), checkable offline from a QR code.
 | `rl-monitor` | `rl-monitor`: the public monitor; checks both logs from their public files, rebuilds the supersession index and compares it with the operator's |
 | `rl-cli` | `rl`: verify offline or online (text, file, image or PDF), draw QR codes, download registry snapshots, write the demo |
 | `rl-wasm` | The verifier and a QR decoder for the browser (`web/verifier`) |
+| `rl-wasm-pdf` | The PDF reader for the browser: a separate module the web verifier loads only when a PDF is opened |
 | `rl-ffi` | The verifier for Android and iOS through uniffi |
 
 ## Build and test
@@ -173,14 +174,16 @@ issuers under `[watch]` (keys added or revoked, suspensions) are reported as not
 
 ```sh
 rustup target add wasm32-unknown-unknown   # once; also the wasm-bindgen CLI at the Cargo.lock version
-sh web/verifier/build.sh                   # builds pkg/; installs the demo data/ if there is none
+sh web/verifier/build.sh                   # builds pkg/ and pkg-pdf/; installs the demo data/ if there is none
 cd web/verifier && python -m http.server 8000
 ```
 
 An installable, offline page (service worker) that scans with the camera or reads a photo or a
 PDF. When online it then checks for later corrections and withdrawals (a setting turns this off).
 With the demo data the online answers are static files, so `genuine` shows as superseded and
-`withdrawn` as withdrawn. It uses the browser's
+`withdrawn` as withdrawn. The page downloads about 1.1 MB of WebAssembly on the first visit; the
+PDF reader (another 1.1 MB) is fetched only the first time someone opens a PDF, and is then kept
+for offline use too. It uses the browser's
 `BarcodeDetector` where there is one (Chrome on Android) and otherwise the Rust decoder in a Web
 Worker (slower: seconds per code). The camera and offline mode need https or `localhost`, so to
 test on a phone, serve `web/verifier` from an https host (GitHub Pages works), then open

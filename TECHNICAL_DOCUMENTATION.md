@@ -586,6 +586,7 @@ results-log/
     rl-monitor/    monitors
     rl-issuer/     issuer SDK and sidecar
     rl-wasm/       wasm-bindgen wrapper for the web verifier
+    rl-wasm-pdf/   PDF reader for the web verifier, loaded only when a PDF is opened
     rl-ffi/        uniffi / flutter_rust_bridge wrapper for mobile
   bins/  rl-sequencer  rl-witness  rl-monitor  rl  (CLI)  rl-issuer
   web/verifier/    static PWA using rl-wasm

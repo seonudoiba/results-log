@@ -4,7 +4,17 @@
 // afterwards. When online, it then asks the log whether the document was since corrected or
 // withdrawn: only the document's log entry number is sent, and the answer is checked here.
 
-import init, { Verifier, is_results_log_code, pdf_code } from "./pkg/rl_wasm.js";
+import init, { Verifier, is_results_log_code } from "./pkg/rl_wasm.js";
+
+// The PDF reader is its own WebAssembly module, about as large as the verifier: it is fetched
+// only the first time someone opens a PDF (then the service worker keeps it for offline use).
+let pdfReader = null;
+function loadPdfReader() {
+  pdfReader ??= import("./pkg-pdf/rl_wasm_pdf.js")
+    .then(async (m) => { await m.default(); return m; })
+    .catch((e) => { pdfReader = null; throw new Error(`could not load the PDF reader: ${e.message || e}`); });
+  return pdfReader;
+}
 
 const $ = (id) => document.getElementById(id);
 const show = (id, on = true) => { $(id).hidden = !on; };
@@ -163,10 +173,11 @@ async function loop() {
 
 const GOOD = new Set(["valid", "valid_offline"]);
 
+// pdf: what the PDF reader found about the file the code came from ({intact, original_sha256}).
 async function check(text, pdf = null) {
   const id = ++checkId;
   const now = () => Date.now() / 1000;
-  let report = JSON.parse(verifier.verify_document(text, now(), pdf, null, null));
+  let report = JSON.parse(verifier.verify_document(text, now(), pdf?.intact, pdf?.original_sha256, null, null));
   const url = report.status !== "invalid" && onlineEnabled() && navigator.onLine
     ? verifier.online_url(text)
     : null;
@@ -188,7 +199,7 @@ async function check(text, pdf = null) {
     error = e.name === "AbortError" ? "no answer within 15 seconds" : String(e.message || e);
   }
   if (id !== checkId) return;
-  report = JSON.parse(verifier.verify_document(text, now(), pdf, answer, error));
+  report = JSON.parse(verifier.verify_document(text, now(), pdf?.intact, pdf?.original_sha256, answer, error));
   render(report, "");
   buzz(report);
 }
@@ -260,10 +271,16 @@ $("photo").onchange = async (e) => {
   scanStatus("Reading the code…");
   if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const text = pdf_code(bytes);
+      const [bytes, { read_pdf }] = await Promise.all([
+        file.arrayBuffer().then((b) => new Uint8Array(b)),
+        loadPdfReader(),
+      ]);
+      const found = read_pdf(bytes);
+      const pdf = { intact: found.intact, original_sha256: found.original_sha256 };
+      const text = found.code;
+      found.free();
       scanStatus("");
-      check(text, bytes);
+      check(text, pdf);
     } catch (err) {
       scanStatus("");
       scanError(String(err.message || err));
