@@ -3,7 +3,6 @@
 A public, append-only, tamper-evident log of issued documents (results, transcripts, certificates,
 licences, permits), checkable offline from a QR code.
 
-* [PRD.md](PRD.md): what we are building and why.
 * [TECHNICAL_DOCUMENTATION.md](TECHNICAL_DOCUMENTATION.md): the design and formats.
 
 ## Status
