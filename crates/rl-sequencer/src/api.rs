@@ -40,6 +40,7 @@ pub fn router<S: Storage>(seq: Sequencer<S>, cfg: ApiConfig) -> Router {
         .route("/v1/add-entry", post(add_entry::<S>))
         .route("/v1/lookup", get(lookup::<S>))
         .route("/v1/proof", get(proof::<S>))
+        .route("/v1/entries", get(entries::<S>))
         .route("/v1/consistency", get(consistency::<S>))
         .route("/healthz", get(|| async { "ok" }));
     if serve_static {
@@ -164,6 +165,33 @@ async fn proof_bundle<S: Storage>(
 }
 
 #[derive(Deserialize)]
+struct EntriesParams {
+    doc_ref: String,
+}
+
+/// The caller's own entries with this document reference (issuer id from the token's
+/// principal, so an issuer only ever sees its own).
+async fn entries<S: Storage>(
+    State(st): State<Arc<AppState<S>>>,
+    headers: HeaderMap,
+    Query(q): Query<EntriesParams>,
+) -> Result<Response, ApiError> {
+    let principal = authorize(&st, &headers)?;
+    let bad = |m: &str| ApiError(StatusCode::BAD_REQUEST, m.into());
+    let issuer = hex::decode(&principal).map_err(|_| bad("this token is not an issuer's"))?;
+    let doc_ref = hex::decode(&q.doc_ref)
+        .ok()
+        .filter(|d| d.len() == 16)
+        .ok_or_else(|| bad("doc_ref must be 32 hex digits"))?;
+    let found = st.seq.find(&[issuer, doc_ref].concat()).await?;
+    let list: Vec<_> = found
+        .into_iter()
+        .map(|(i, e)| serde_json::json!({ "index": i, "entry": B64.encode(e) }))
+        .collect();
+    Ok(Json(serde_json::json!({ "entries": list })).into_response())
+}
+
+#[derive(Deserialize)]
 struct LookupParams {
     leaf_hash: String,
 }
@@ -190,7 +218,13 @@ async fn lookup<S: Storage>(
             StatusCode::ACCEPTED,
             "integrated; checkpoint not yet published".into(),
         )),
-        None => Err(ApiError(StatusCode::NOT_FOUND, "not in the log".into())),
+        None => match st.seq.rejected_reason(&lh)? {
+            Some(r) => Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("entry rejected: {r}"),
+            )),
+            None => Err(ApiError(StatusCode::NOT_FOUND, "not in the log".into())),
+        },
     }
 }
 

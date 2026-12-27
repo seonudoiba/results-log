@@ -3,6 +3,7 @@
 //! * [`FsStorage`]: a local directory, with atomic writes (write to a temporary file, fsync,
 //!   rename). Suitable for a single host behind a static file server or CDN.
 //! * [`MemStorage`]: in memory, with optional fault injection, for tests.
+//! * `HttpStorage` (feature `http`): a log's public files over HTTP(S), read-only.
 //! * `ObjectStorage` (feature `object_store`): S3, Cloudflare R2 and other S3-compatible stores.
 
 #![forbid(unsafe_code)]
@@ -14,6 +15,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "http")]
+mod http;
+#[cfg(feature = "http")]
+pub use http::HttpStorage;
 #[cfg(feature = "object_store")]
 mod object;
 #[cfg(feature = "object_store")]

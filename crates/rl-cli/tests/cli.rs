@@ -98,3 +98,47 @@ fn qr_and_registry_snapshot_commands() {
         Some(4)
     );
 }
+
+#[test]
+fn pdf_documents_verify_and_edits_are_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    assert!(rl(&["demo", "."], d).status.success());
+    for (name, code) in [("genuine", 0), ("altered", 1), ("compromised-key", 2)] {
+        let o = rl(&["verify", "--json", &format!("{name}.pdf")], d);
+        assert_eq!(
+            o.status.code(),
+            Some(code),
+            "{name}.pdf: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let o = rl(&["verify", "--json", "genuine.pdf"], d);
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    // The demo schema logs no PDF hash: the code is proven, the rest of the file is not.
+    assert_eq!(j["pdf"], "not_logged");
+
+    // Any change to the file after issue makes it invalid, even with a genuine code inside.
+    let mut pdf = std::fs::read(d.join("genuine.pdf")).unwrap();
+    pdf.extend_from_slice(b"\n% an edit appended later\n");
+    std::fs::write(d.join("edited.pdf"), &pdf).unwrap();
+    let o = rl(&["verify", "--json", "edited.pdf"], d);
+    assert_eq!(o.status.code(), Some(1));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["problem"], "pdf_altered");
+
+    // A PDF without a code is a usage error with a hint.
+    std::fs::write(d.join("plain.pdf"), rl_pdf_plain()).unwrap();
+    let o = rl(&["verify", "plain.pdf"], d);
+    assert_eq!(o.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no Results Log code"));
+}
+
+fn rl_pdf_plain() -> Vec<u8> {
+    rl_pdf::simple_document(&rl_pdf::SimpleDocument {
+        heading: "Plain",
+        subheading: "",
+        rows: &[],
+        note: "",
+    })
+}

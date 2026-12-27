@@ -435,6 +435,20 @@ PDFs embed the same payload as an attachment (`results-log.cbor`) and show the Q
 either the scanned QR or the uploaded PDF; with the PDF it also checks `pdf_sha256` against the file's bytes
 (excluding the attachment, using a defined hashing of the PDF before embedding).
 
+The defined hashing (`rl-pdf`):
+
+1. The issuer has the **original** PDF (its own template, or `rl-issuer`'s plain one) and puts
+   `pdf_sha256 = SHA-256(original)` in the claims, if the schema has that field. Then it logs the document.
+2. The code is embedded as an **incremental update** appended to the original: the original's bytes stay unchanged
+   as a prefix. The update rewrites the stamped page (wrapping its content in `q … Q` and adding the QR as vector
+   rectangles plus a caption) and the catalog (adding `/Names /EmbeddedFiles` with `results-log.cbor`). The file
+   specification records `/RLOriginalLength` and the stamp's position (`/RLStamp`, integer micrometres).
+3. The update is **deterministic**: fixed object numbers after the original's, no timestamps, integer geometry. A
+   verifier takes the first `RLOriginalLength` bytes, embeds the attached payload again with the recorded stamp and
+   compares the result with the whole file. Any later change (an edit, another incremental update, added pages)
+   fails this check (`pdf_altered`); a genuine code in another document fails the hash check (`pdf_mismatch`).
+4. Encrypted PDFs and PDFs that already have attachments are refused at issue.
+
 ## 15. Verification
 
 ```
@@ -484,7 +498,8 @@ Monitors read the static tiles only; they need no special access.
 |---|---|
 | `POST /v1/add-entry?wait=true` | Body: CBOR entry. Returns `{index, inclusion_proof, checkpoint}` (CBOR or JSON). |
 | `GET /v1/proof?index=&size=` | Inclusion proof for an index against a given tree size. |
-| `GET /v1/entries?doc_ref=` | The issuer's own entries by document reference. |
+| `GET /v1/entries?doc_ref=` | The issuer's own entries by document reference (the issuer comes from the API token, so an issuer only sees its own). |
+| `GET /v1/lookup?leaf_hash=` | Where an entry is, with its proof; `422` with the reason if it was rejected at integration. |
 
 Rate limits per issuer (default 50 entries/s, burst 1,000) and a daily quota tied to the issuer's plan.
 

@@ -50,6 +50,8 @@ pub struct BatchOutcome {
     /// Validator metadata to store, by index.
     pub meta: Vec<(u64, Vec<u8>)>,
     pub rejected: Vec<(Hash, String)>,
+    /// Lookup keys of integrated entries.
+    pub keys: Vec<(Vec<u8>, u64)>,
 }
 
 fn finish_pending(tx: &rusqlite::Transaction<'_>, b: &BatchOutcome) -> rusqlite::Result<()> {
@@ -117,6 +119,11 @@ impl Db {
                  idx  INTEGER PRIMARY KEY,
                  data BLOB NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS lookup (
+                 key BLOB NOT NULL,
+                 idx INTEGER NOT NULL,
+                 PRIMARY KEY (key, idx)
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS witness_state (
                  witness TEXT PRIMARY KEY,
                  size    INTEGER NOT NULL
@@ -152,6 +159,15 @@ impl Db {
             params![&root[..]],
         )?;
         Ok(())
+    }
+
+    /// Indices of entries with this lookup key, in order.
+    pub fn find(&self, key: &[u8]) -> rusqlite::Result<Vec<u64>> {
+        let mut q = self
+            .conn
+            .prepare_cached("SELECT idx FROM lookup WHERE key = ?1 ORDER BY idx")?;
+        q.query_map(params![key], |r| r.get::<_, i64>(0).map(|i| i as u64))?
+            .collect()
     }
 
     pub fn integrated_index(&self, leaf_hash: &Hash) -> rusqlite::Result<Option<u64>> {
@@ -253,6 +269,11 @@ impl Db {
                 tx.prepare_cached("INSERT OR REPLACE INTO meta (idx, data) VALUES (?1, ?2)")?;
             for (i, d) in &b.meta {
                 meta.execute(params![*i as i64, d])?;
+            }
+            let mut keys =
+                tx.prepare_cached("INSERT OR IGNORE INTO lookup (key, idx) VALUES (?1, ?2)")?;
+            for (k, i) in &b.keys {
+                keys.execute(params![k, *i as i64])?;
             }
         }
         finish_pending(&tx, b)?;

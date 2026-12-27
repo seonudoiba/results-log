@@ -110,6 +110,10 @@ pub enum Problem {
     RegistryOutdated(DocumentProblem),
     /// The issuer dated the document later than the log says it was logged.
     IssuedAfterLogging { issued_at: u64, logged_by: u64 },
+    /// The PDF was changed after the code was embedded in it.
+    PdfAltered,
+    /// The PDF is not the one whose hash the issuer logged.
+    PdfMismatch,
 }
 
 impl fmt::Display for Problem {
@@ -129,6 +133,12 @@ impl fmt::Display for Problem {
             Problem::IssuedAfterLogging { .. } => {
                 f.write_str("the issue date is later than the date the log recorded the document")
             }
+            Problem::PdfAltered => f.write_str(
+                "the PDF file was changed after it was issued; ask the holder for the original file",
+            ),
+            Problem::PdfMismatch => f.write_str(
+                "the PDF file is not the one the issuer logged, although its code is genuine",
+            ),
         }
     }
 }
@@ -174,6 +184,26 @@ pub struct Report {
     pub logged_by: Option<u64>,
     /// Latest witness time of the registry snapshot.
     pub registry_as_of: Option<u64>,
+    /// Set by [`Report::check_pdf`] when a PDF file was verified.
+    pub pdf: Option<PdfCheck>,
+}
+
+/// What the verifier learned about a PDF file (from `rl_pdf::inspect`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PdfFacts {
+    /// The file is exactly the original plus the embedded code.
+    pub intact: bool,
+    /// SHA-256 of the original, before the code was embedded.
+    pub original_sha256: [u8; 32],
+}
+
+/// The PDF file's own check, when the code in it is genuine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfCheck {
+    /// The file is the one whose hash the issuer logged.
+    Matches,
+    /// The issuer did not log the file's hash: only the details in the code are proven.
+    NotLogged,
 }
 
 impl Report {
@@ -185,6 +215,37 @@ impl Report {
             checkpoint_size: None,
             logged_by: None,
             registry_as_of: None,
+            pdf: None,
+        }
+    }
+
+    /// Adds the checks of a PDF file the code was taken from: unchanged since issue, and the
+    /// same file whose hash (`pdf_sha256` in the schema) the issuer logged.
+    #[cfg(feature = "std")]
+    pub fn check_pdf(&mut self, facts: &PdfFacts, schemas: Option<&schema::Schemas>) {
+        if self.status == Status::Invalid {
+            return;
+        }
+        if !facts.intact {
+            self.status = Status::Invalid;
+            self.problem = Some(Problem::PdfAltered);
+            return;
+        }
+        let logged = self.details.as_ref().and_then(|d| {
+            let s = schemas?.get(&d.schema_sha256?)?;
+            let f = s.fields.iter().find(|f| f.name == "pdf_sha256")?;
+            match d.claims.get(f.key)? {
+                rl_entry::Claim::Bytes(b) => Some(b),
+                _ => None,
+            }
+        });
+        match logged {
+            Some(h) if h == facts.original_sha256 => self.pdf = Some(PdfCheck::Matches),
+            Some(_) => {
+                self.status = Status::Invalid;
+                self.problem = Some(Problem::PdfMismatch);
+            }
+            None => self.pdf = Some(PdfCheck::NotLogged),
         }
     }
 
@@ -245,6 +306,7 @@ pub fn verify(text: &str, trust: &Trust, registry: &RegistrySnapshot, now: u64) 
             checkpoint_size: None,
             logged_by: None,
             registry_as_of: registry.as_of(),
+            pdf: None,
         };
     };
     // 3. The checkpoint, rebuilt from the policy's names, must meet the policy.
@@ -260,6 +322,7 @@ pub fn verify(text: &str, trust: &Trust, registry: &RegistrySnapshot, now: u64) 
         checkpoint_size: Some(cp.checkpoint.size),
         logged_by: cp.earliest_cosignature(),
         registry_as_of: registry.as_of(),
+        pdf: None,
     };
     // 7. The entry (with the recomputed commitment) is in the tree.
     let leaf = p.leaf_hash();

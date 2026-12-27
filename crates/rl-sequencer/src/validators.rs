@@ -105,6 +105,11 @@ pub fn issuer_principal(id: &IssuerId) -> String {
 }
 
 impl EntryValidator for DocumentValidator {
+    fn lookup_key(&self, entry: &[u8]) -> Option<Vec<u8>> {
+        let e = Entry::parse(entry).ok()?;
+        Some([&e.body.issuer[..], &e.body.doc_ref[..]].concat())
+    }
+
     fn precheck(&self, entry: &[u8], principal: &str) -> Result<(), String> {
         let e = Entry::parse(entry).map_err(|e| e.to_string())?;
         let want = issuer_principal(&e.body.issuer);

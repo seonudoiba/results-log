@@ -1,7 +1,7 @@
 //! Reports for people: the message shown by the apps, and JSON for the web and mobile wrappers.
 
 use crate::schema::{Schemas, label};
-use crate::{Details, Problem, Report, Status};
+use crate::{Details, PdfCheck, Problem, Report, Status};
 use rl_entry::{Claim, Kind, Reason};
 use serde_json::{Value, json};
 
@@ -145,6 +145,15 @@ impl Report {
                         .map_or(String::new(), |r| format!(", {}", reason_text(r)))
                 );
             }
+            match self.pdf {
+                Some(PdfCheck::Matches) => {
+                    m += " The PDF file is exactly the one the issuer logged.";
+                }
+                Some(PdfCheck::NotLogged) => {
+                    m += " The issuer did not log this PDF file's fingerprint, so only the details shown here are proven, not the rest of the file.";
+                }
+                None => {}
+            }
             if d.historic {
                 m += &format!(
                     " The issue date, {}, is stated by the issuer; the log recorded it later.",
@@ -171,6 +180,8 @@ impl Report {
             Problem::Registry(_) => "registry",
             Problem::RegistryOutdated(_) => "registry_outdated",
             Problem::IssuedAfterLogging { .. } => "issued_after_logging",
+            Problem::PdfAltered => "pdf_altered",
+            Problem::PdfMismatch => "pdf_mismatch",
         });
         let time = |t: Option<u64>| t.map(fmt_time);
         let details = self.details.as_ref().map(|d| {
@@ -216,6 +227,7 @@ impl Report {
             "checked_as_of_text": time(self.logged_by),
             "registry_as_of": self.registry_as_of,
             "registry_as_of_text": time(self.registry_as_of),
+            "pdf": self.pdf.map(|p| match p { PdfCheck::Matches => "matches", PdfCheck::NotLogged => "not_logged" }),
         })
     }
 }

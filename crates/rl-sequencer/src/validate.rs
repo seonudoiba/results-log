@@ -30,6 +30,12 @@ pub trait EntryValidator: Send + Sync + 'static {
     /// Called for each entry once its batch is durably committed, in log order.
     fn committed(&self, _index: u64, _entry: &[u8]) {}
 
+    /// A key under which the entry can be found later (`/v1/entries`), or `None`. For document
+    /// logs: issuer id ‖ `doc_ref`, so issuers find their entries by document number.
+    fn lookup_key(&self, _entry: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     /// If true, [`EntryValidator::committed`] is also called for every entry already in the
     /// log when the sequencer starts (for validators that keep their state in memory).
     fn needs_replay(&self) -> bool {

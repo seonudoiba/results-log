@@ -14,7 +14,8 @@ licences, permits), checkable offline from a QR code.
 | M2 Issuer registry log, key rotation and revocation, schemas | Done (no admin CLI yet; entries are built with the library) |
 | M3 Witness binary and protocol; trust policy | Done |
 | M4 QR format, `rl-verify`, web PWA, CLI, mobile binding | Done; the acceptance test (a printed document verified offline on a mid-range Android phone) needs a phone |
-| M5–M6 | Not started |
+| M5 Issuer SDK, sidecar, PDF embedding, issuer monitor | Done; the acceptance (a pilot issuer issuing from its own system) is covered end to end by `crates/rl-issuer/tests/pilot.rs`, and next needs a real institution |
+| M6 Supersession index, public monitor, online verification | Not started |
 
 ## Crates
 
@@ -25,12 +26,14 @@ licences, permits), checkable offline from a QR code.
 | `rl-tiles` | C2SP `tlog-tiles` paths and encoding, tiles to write per growth step, proofs from tiles (`no_std`) |
 | `rl-entry` | Strict deterministic CBOR, claims (NFC), commitments, `doc_ref`, signed entries (`no_std`) |
 | `rl-registry` | Registry entries (issuers, keys, schemas, suspensions), the rules for applying them, key status at a time (`no_std`) |
-| `rl-storage` | Filesystem (atomic writes), in-memory (fault injection) and S3/R2 (`object_store` feature) backends |
+| `rl-storage` | Filesystem (atomic writes), in-memory (fault injection), S3/R2 (`object_store` feature) and read-only HTTP (`http` feature) backends |
 | `rl-sequencer` | Pending pool (SQLite), batching, tile writing, signed checkpoints, startup consistency checks, HTTP API; document and registry validators; registry follower; witness client |
 | `rl-witness` | C2SP `tlog-witness` server: cosigns only checkpoints that extend what it already cosigned; keeps evidence of refused forks |
 | `rl-qr` | QR payload (compact CBOR, Base45, `RL1:`), rebuilt checkpoint notes, QR drawing (`render` feature) (`no_std`) |
 | `rl-verify` | The offline verifier: trust policy, registry snapshots, verdicts and reports; `demo` feature builds a complete example (`no_std` without `std`) |
-| `rl-cli` | `rl`: verify (text, file or image), draw QR codes, download registry snapshots, write the demo |
+| `rl-pdf` | Stamps the QR code into a PDF and attaches the payload as an incremental update; detects any later change to the file |
+| `rl-issuer` | Issuer SDK, local ledger, `rl-issuer` CLI (keygen, issue, correct, withdraw, CSV batch, lookup, recover), sidecar HTTP API and issuer monitor |
+| `rl-cli` | `rl`: verify (text, file, image or PDF), draw QR codes, download registry snapshots, write the demo |
 | `rl-wasm` | The verifier and a QR decoder for the browser (`web/verifier`) |
 | `rl-ffi` | The verifier for Android and iOS through uniffi |
 
@@ -90,10 +93,53 @@ cargo run -p rl-cli -- verify --data demo demo/genuine.png     # VALID OFFLINE
 cargo run -p rl-cli -- verify --data demo demo/altered.txt     # NOT VALID
 ```
 
-`rl verify` reads the code's text, a text file or a PNG/JPEG of the code; exit status 0 valid,
+`rl verify` reads the code's text, a text file, a PNG/JPEG of the code or a PDF with the code
+embedded (it then also checks the file was not changed after issue and, if the schema has a
+`pdf_sha256` field, that it is the file the issuer logged); exit status 0 valid,
 1 not valid, 2 issuer key compromised, 3 needs an online check. A real verifier needs the trust
 policy (`config/trust-policy.example.toml`, with its `[registry]` section) and a registry
 snapshot: `rl registry-snapshot https://registry.example.org/log --trust trust.toml registry.snapshot`.
+
+## Issue documents
+
+An issuer runs `rl-issuer` on its own machine; the signing key never leaves it.
+
+```sh
+rl-issuer keygen                     # writes issuer.key and ref.key, prints the public key
+#   send the public key to the registration authority, which registers it with your schemas
+cp config/issuer.example.toml issuer.toml    # then fill in your id, the log and your schemas
+rl-issuer issue --set holder_name="Ada Obi" --set programme="BSc Physics" ... --out ada.pdf
+rl-issuer batch --csv graduates.csv --out out/   # one PDF per row, plus out/report.csv
+rl-issuer correct --index 412 --reason typo --set ... --out fixed.pdf
+rl-issuer withdraw --index 412 --reason fraud
+rl-issuer lookup --doc-number TR/2027/0042
+rl-issuer monitor --from-now         # first run for a new key; then run it on a schedule
+rl-issuer serve                      # local HTTP API for systems in other languages
+```
+
+Every entry is written to the local ledger (`ledger.db`, SQLite) *before* it is sent, so a crash
+cannot make the monitor mistake your own entry for a stolen key's; `rl-issuer recover` settles
+interrupted submissions. Back up the ledger and both keys: the ledger holds the salts needed to
+reprint codes and issue corrections.
+
+`rl-issuer monitor` reads only the log's public checkpoint and tiles, authenticates every entry
+against the signed root, and exits with status 2 (printing `ALARM:`) if an entry carries your
+issuer id but did not come from your ledger. Run it from cron or a scheduler and alert on it.
+
+The sidecar (`rl-issuer serve`, default `127.0.0.1:7800`) takes JSON:
+
+```sh
+curl -s localhost:7800/v1/issue -H 'authorization: Bearer <serve.token>' -d '{
+  "doc_type": 3,
+  "claims": {"holder_name": "Ada Obi", "programme": "BSc Physics", "class": "First Class",
+             "cgpa": "4.70", "date_awarded": "2027-07-14", "doc_number": "TR/2027/0100"},
+  "outputs": ["text", "png", "pdf"]
+}'
+```
+
+It also has `POST /v1/correct`, `POST /v1/withdraw`, `GET /v1/documents?doc_number=`,
+`GET /v1/documents/{index}` (reprint with a fresh proof) and `POST /v1/monitor`. Binary outputs
+are base64.
 
 ### Web verifier
 

@@ -2,7 +2,7 @@
 
 use rl_qr::render;
 use rl_verify::schema::Schemas;
-use rl_verify::{RegistrySnapshot, Status, Trust};
+use rl_verify::{PdfFacts, RegistrySnapshot, Status, Trust};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,7 +11,7 @@ const USAGE: &str = "\
 usage:
   rl verify [--data DIR] [--trust FILE] [--registry FILE] [--schemas FILE] [--json] INPUT
       Check a document offline. INPUT is the scanned text (RL1:...), a text file, a PNG or
-      JPEG image of the QR code, or - for standard input. DIR (default .) holds trust.toml,
+      JPEG image of the QR code, a PDF with the code embedded, or - for standard input. DIR (default .) holds trust.toml,
       registry.snapshot and schemas.json. Exit status: 0 valid, 1 not valid, 2 key
       compromised, 3 needs an online check, 4 usage or setup error.
   rl qr INPUT OUT.svg|OUT.png [--size-mm N]
@@ -59,8 +59,14 @@ fn scan_image(data: &[u8]) -> Result<Vec<String>, String> {
 
 /// The payload text from an argument: the text itself, `-`, a text file or an image.
 fn input_text(arg: &str) -> Result<String, String> {
+    input(arg).map(|i| i.0)
+}
+
+/// Like [`input_text`], also accepting a PDF with an embedded code (§14.3), whose own checks
+/// are returned too.
+fn input(arg: &str) -> Result<(String, Option<PdfFacts>), String> {
     if arg.starts_with(rl_qr::PREFIX) {
-        return Ok(arg.to_string());
+        return Ok((arg.to_string(), None));
     }
     let data = if arg == "-" {
         let mut v = Vec::new();
@@ -69,18 +75,30 @@ fn input_text(arg: &str) -> Result<String, String> {
     } else {
         read(Path::new(arg))?
     };
+    if data.starts_with(b"%PDF") {
+        let e = rl_pdf::inspect(&data)
+            .map_err(|e| e.to_string())?
+            .ok_or("this PDF has no Results Log code attached: scan the printed code instead")?;
+        let text = format!("{}{}", rl_qr::PREFIX, rl_qr::base45::encode(&e.payload));
+        let facts = PdfFacts {
+            intact: e.intact,
+            original_sha256: e.original_sha256,
+        };
+        return Ok((text, Some(facts)));
+    }
     let is_image = data.starts_with(b"\x89PNG") || data.starts_with(&[0xff, 0xd8]);
     if is_image {
         let codes = scan_image(&data)?;
-        return Ok(codes
+        let text = codes
             .iter()
             .find(|c| c.starts_with(rl_qr::PREFIX))
             .unwrap_or(&codes[0])
-            .clone());
+            .clone();
+        return Ok((text, None));
     }
     String::from_utf8(data)
-        .map(|s| s.trim().to_string())
-        .map_err(|_| "input is not text or a PNG/JPEG image".into())
+        .map(|s| (s.trim().to_string(), None))
+        .map_err(|_| "input is not text, a PDF or a PNG/JPEG image".into())
 }
 
 struct Args {
@@ -144,8 +162,11 @@ fn verify(args: &[String]) -> Result<ExitCode, String> {
         Err(_) if a.opt("--schemas").is_none() => None,
         Err(e) => return Err(format!("reading {}: {e}", schemas_path.display())),
     };
-    let text = input_text(input)?;
-    let report = rl_verify::verify(&text, &trust, &registry, now());
+    let (text, pdf) = self::input(input)?;
+    let mut report = rl_verify::verify(&text, &trust, &registry, now());
+    if let Some(f) = &pdf {
+        report.check_pdf(f, schemas.as_ref());
+    }
     if a.flags.iter().any(|f| f == "--json") {
         println!("{:#}", report.to_json(schemas.as_ref()));
     } else {
@@ -192,6 +213,38 @@ fn png(text: &str, scale: usize) -> Result<Vec<u8>, String> {
     img.write_to(&mut out, image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
     Ok(out.into_inner())
+}
+
+/// A demo document as a PDF with the code embedded (the claims as printed, labelled from the
+/// demo schema).
+fn demo_pdf(text: &str) -> Result<Vec<u8>, String> {
+    let p = rl_qr::Payload::from_text(text).map_err(|e| e.to_string())?;
+    let schema: rl_verify::schema::Schema =
+        serde_json::from_str(rl_verify::demo::SCHEMA).map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> = schema
+        .order()
+        .into_iter()
+        .filter_map(|k| {
+            let v = match p.claims.get(k)? {
+                rl_entry::Claim::Text(t) => t,
+                rl_entry::Claim::Uint(n) => n.to_string(),
+                rl_entry::Claim::Bytes(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
+            };
+            Some((rl_verify::schema::label(&schema.field(k)?.name), v))
+        })
+        .collect();
+    let original = rl_pdf::simple_document(&rl_pdf::SimpleDocument {
+        heading: "Lagoon City University (demo)",
+        subheading: "Degree result",
+        rows: &rows,
+        note: "DEMO DOCUMENT: the keys behind it are public. Scan the code below to check it.",
+    });
+    rl_pdf::embed(
+        &original,
+        &p.to_bytes(),
+        &rl_pdf::Stamp::default_for_simple("Check with: rl verify --data DIR this.pdf"),
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn qr(args: &[String]) -> Result<ExitCode, String> {
@@ -344,6 +397,7 @@ fn demo(args: &[String]) -> Result<ExitCode, String> {
         write(&dir.join(format!("{}.txt", doc.name)), &doc.text)?;
         write(&dir.join(format!("{}.svg", doc.name)), &svg)?;
         write(&dir.join(format!("{}.png", doc.name)), png(&doc.text, 6)?)?;
+        write(&dir.join(format!("{}.pdf", doc.name)), demo_pdf(&doc.text)?)?;
         let rows: String = doc
             .printed
             .iter()

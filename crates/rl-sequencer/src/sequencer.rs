@@ -320,6 +320,11 @@ impl<S: Storage> Sequencer<S> {
         Ok(self.inner.db.lock().unwrap().integrated_index(leaf_hash)?)
     }
 
+    /// Why an entry was rejected at integration, if it was.
+    pub fn rejected_reason(&self, leaf_hash: &Hash) -> Result<Option<String>, Error> {
+        Ok(self.inner.db.lock().unwrap().rejected_reason(leaf_hash)?)
+    }
+
     /// Waits until the entry with `leaf_hash` is in a published checkpoint.
     pub async fn wait_published(&self, leaf_hash: &Hash) -> Result<(u64, Published), Error> {
         let mut rx = self.inner.published.subscribe();
@@ -370,6 +375,9 @@ impl<S: Storage> Sequencer<S> {
                         out.meta.extend(meta);
                         let i = next.push(row.entry.clone());
                         out.integrated.push((row.leaf_hash, i));
+                        if let Some(k) = inner.validator.lookup_key(&row.entry) {
+                            out.keys.push((k, i));
+                        }
                         entries.push(row.entry);
                     }
                     Err(reason) => {
@@ -582,6 +590,19 @@ impl<S: Storage> Sequencer<S> {
     }
 
     /// Inclusion proof for `index` in the published tree of `size`.
+    /// Published entries with this lookup key (see [`EntryValidator::lookup_key`]): their
+    /// indices and bytes.
+    pub async fn find(&self, key: &[u8]) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+        let size = self.latest().size;
+        let found: Vec<u64> = self.inner.db.lock().unwrap().find(key)?;
+        let mut out = Vec::new();
+        for i in found.into_iter().filter(|&i| i < size) {
+            let mut e = crate::proofs::read_entries(self.storage(), i, i + 1, size).await?;
+            out.push((i, e.pop().expect("one entry")));
+        }
+        Ok(out)
+    }
+
     pub async fn inclusion_proof(&self, index: u64, size: u64) -> Result<Vec<Hash>, Error> {
         if size > self.latest().size {
             return Err(Error::Proof(format!(
